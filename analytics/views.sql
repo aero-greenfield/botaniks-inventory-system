@@ -1,0 +1,4 @@
+-- Star-schema view layer over the demo database (data/demo_inventory.db, SQLite).
+-- Facts: fact_consumption, fact_receipts, fact_shipments
+-- Dimensions: dim_material, dim_product, dim_lot (dim_date is generated in export_views.py)
+-- Each view's grain is noted above it. Never run against production.

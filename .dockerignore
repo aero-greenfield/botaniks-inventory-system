@@ -123,3 +123,6 @@ exports/*.xlsx
 # - Without .dockerignore: 1GB+ (wasteful!) 
 # - Build time: 30 seconds vs 2+ minutes
 
+
+# Analytics layer (Power BI files, demo CSVs) — not needed by the app
+analytics/
