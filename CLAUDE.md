@@ -71,6 +71,7 @@ Every mutating action calls `log_action(...)` ([services/audit.py](services/audi
 - User-facing messages after a redirect use Flask `flash()` (session-backed), not URL query params.
 - Don't surface raw exception text to users — log it server-side and show a generic message (see the `create_batch` ValueError handling for the pattern).
 - Excel exports go through `export_to_excel()` in [helper_functions.py](helper_functions.py) and land in `exports/`.
+- **Writing code:** whenever you write, edit, fix, refactor or review code, follow [.claude/skills/ponytail-coding/SKILL.md](.claude/skills/ponytail-coding/SKILL.md). It runs `ponytail:ponytail`, picks lite/full/ultra for the task, and opens with a `ponytail: <level> — <why>` line. Re-check the level when the task changes, and announce each switch.
 
 ## Tests
 
