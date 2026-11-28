@@ -111,3 +111,13 @@ it doesn't block Render's deploy. The pre-push hook is the real gate.
 Before editing `templates/`, `static/css` or `static/js`, load [.claude/skills/ui-design/SKILL.md](.claude/skills/ui-design/SKILL.md).
 It holds the design audit, the approved design system, the known gaps and the UI working norms.
 
+## Analytics layer (`analytics/`, in progress)
+
+Power BI reporting for the portfolio. See [analytics/README.md](analytics/README.md) for the model, measures and limitations.
+
+- **Demo data only.** `analytics/seed_analytics_data.py` builds `data/analytics_demo.db` (~6 months of
+  simulated operations). Never point the analytics scripts at `data/inventory.db` or production.
+- `analytics/views.sql` holds the star-schema views (facts + dimensions). `analytics/export_views.py`
+  runs them and writes CSVs to `analytics/data/` for Power BI.
+- Read-only: nothing in `analytics/` writes to app tables. `analytics/` is excluded from the Docker image.
+
