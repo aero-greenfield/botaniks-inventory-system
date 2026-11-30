@@ -75,6 +75,18 @@ def test_standard_batch_deducts_from_lot(make_material, make_lot, make_recipe, d
     assert len(mats) == 1 and mats[0][1] == 20  # quantity_used
 
 
+def test_negative_lot_pick_is_rejected(make_material, make_lot, make_recipe, db):
+    # {A: 150, B: -50} sums to the 100 needed, so it passed — and lot B GAINED 50 g.
+    mid = make_material("Matcha")
+    a = make_lot(mid, 200, lot_number="A")
+    b = make_lot(mid, 10, lot_number="B")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 100}])
+    with pytest.raises(ValueError):
+        add_to_batches("Latte", 1, batch_number="NEG1",
+                       lot_selections={mid: [{"lot_id": a, "qty": 150}, {"lot_id": b, "qty": -50}]})
+    assert _lot_qty(db, a)[0] == 200 and _lot_qty(db, b)[0] == 10
+
+
 def test_over_allocation_sum_mismatch_raises(make_material, make_lot, make_recipe):
     mid = make_material("Matcha")
     lid = make_lot(mid, 100)
@@ -632,6 +644,25 @@ def test_stale_snapshot_cannot_duplicate_an_immediate_mix_output_lot(monkeypatch
     assert _lot_qty(db, lid)[0] == 80  # deducted once, at creation
 
 
+def test_deferred_promotion_handles_decimal_quantity(monkeypatch, make_material, make_lot, make_recipe, db):
+    # Postgres returns batches.quantity (NUMERIC) as Decimal; SQLite returns float, so the suite never
+    # saw `float * Decimal` raise TypeError — every deferred batch would sit Planned forever on prod.
+    from decimal import Decimal
+    mid = make_material("Matcha")
+    old = make_lot(mid, 20, received_date="2024-01-01", lot_number="OLD")
+    new = make_lot(mid, 20, received_date="2024-03-01", lot_number="NEW")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 30}])
+    bid = add_to_batches("Latte", 1, batch_number="DEC1", planned_completion_date=PAST,
+                         batch_type="finished", deduction_mode="deferred", lot_selections=None)
+
+    rows = [r[:3] + (Decimal(str(r[3])),) + r[4:] for r in _capture_overdue()]  # as psycopg2 returns it
+    _replay_stale(monkeypatch, rows)
+    promote_planned_batches()
+
+    assert _batch_status(db, bid)[0] == "Ready"
+    assert _lot_qty(db, old)[0] == 0 and _lot_qty(db, new)[0] == 10  # FIFO across two lots
+
+
 def test_promotion_is_idempotent_when_called_twice(make_material, make_lot, make_recipe, db):
     mid = make_material("Matcha")
     lid = make_lot(mid, 100)
@@ -923,6 +954,22 @@ def test_delete_batch_reallocation_reactivates_exhausted_lot(make_material, make
     realloc = get_batch_materials_for_reallocation(bid)
     assert delete_batch(bid, materials_to_reallocate=realloc, reallocate=True) is True
     assert _lot_qty(db, lid) == (20, "active")  # restored and reactivated
+
+
+def test_delete_batch_restores_once_when_material_is_listed_per_lot(make_material, make_lot, make_recipe, db):
+    # The edit page posts one checkbox per LOT row, each carrying the material_id. Ticking both rows of a
+    # two-lot material listed it twice, and each entry restored ALL its lots: 100 g came back as 200 g.
+    mid = make_material("Matcha")
+    a = make_lot(mid, 60, lot_number="A")
+    b = make_lot(mid, 40, lot_number="B")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 100}])
+    bid = add_to_batches("Latte", 1, batch_number="D4",
+                         lot_selections={mid: [{"lot_id": a, "qty": 60}, {"lot_id": b, "qty": 40}]})
+
+    per_lot = [{"material_id": mid, "material_name": "Matcha", "quantity_used": 60},
+               {"material_id": mid, "material_name": "Matcha", "quantity_used": 40}]
+    assert delete_batch(bid, materials_to_reallocate=per_lot, reallocate=True) is True
+    assert _lot_qty(db, a)[0] == 60 and _lot_qty(db, b)[0] == 40  # NOT 120 / 80
 
 
 def test_delete_batch_without_reallocation_leaves_stock_deducted(make_material, make_lot, make_recipe, db):

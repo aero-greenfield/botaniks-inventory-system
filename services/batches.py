@@ -341,6 +341,13 @@ def add_to_batches(product_name, quantity, notes=None, batch_number=None, deduct
                 "A material may have been deleted — please recreate it or update the recipe."
             )
 
+        # Lot picks come from the browser: a zero/negative/NaN qty would ADD stock to that lot while the
+        # per-material sum still matched. Checked before anything is stored (deferred batches keep the JSON).
+        for lot_list in (lot_selections or {}).values():
+            for lot in lot_list:
+                if not float(lot['qty']) > 0:
+                    raise ValueError(f"Lot {lot.get('lot_id')} has a non-positive quantity.")
+
         # Determine status and date_completed based on whether a planned date was given
         if planned_completion_date:
             status = 'Planned'
@@ -774,7 +781,9 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
             #get batch material info from batch id
 
 
-            for mat in materials_to_reallocate: #for each material to reallocate, add back to stock level
+            # One entry per material: the edit page posts one checkbox per LOT row, all carrying the
+            # material_id, and each entry below restores ALL of that material's lots — so a repeat restored twice.
+            for mat in {m['material_id']: m for m in materials_to_reallocate}.values():
                 material_id = mat['material_id']
                 material_name = mat['material_name']
 
@@ -1312,6 +1321,7 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
     Exceptions propagate; the caller rolls back.
     """
     batch_id, batch_number, product_name, quantity, batch_type, planned_lot_selections_json, deduction_mode = batch
+    quantity = float(quantity)  # NUMERIC column -> Decimal on Postgres; float * Decimal raises TypeError
     now = business_today().strftime('%Y-%m-%d')
 
     # a finished/mix batch only owes a deduction here if the user chose to defer it. Rows
@@ -1451,7 +1461,7 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
                 for lot_id, lot_qty, cost in lots:
                     if remaining <= 0:
                         break
-                    take = min(lot_qty, remaining)
+                    take = min(float(lot_qty), remaining)
                     allocations.append((lot_id, take, cost))
                     remaining -= take
 
