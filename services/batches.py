@@ -741,6 +741,8 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
     Deletes a batch from batches.
     Optionally reallocates raw materials back into inventory.
     materials_to_reallocate: list of dicts with keys 'material_id', 'quantity_used', 'material_name' for each material to reallocate back to inventory. Only used if reallocate is True.
+    Returns True on success, None on error, "shipped" if on a shipment, or
+    ("consumed", [batch_numbers]) if it is a component whose output other batches used.
     """
 
     db = get_db_connection()
@@ -771,6 +773,20 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
         if cursor.fetchone():
             logging.info(f"Batch ID {batch_id} is referenced by a shipment; refusing to delete.")
             return "shipped"
+
+        # A component whose output lot other batches drew from can't be deleted: zeroing the lot
+        # orphans their usage, and a later restore from those batches revives a lot that never
+        # existed (production: FTC261123C1). Returns the consuming batch numbers for the message.
+        if batch_type == 'mix' and mix_lot_id:
+            db.execute(cursor, """
+                SELECT DISTINCT b.batch_number FROM batch_materials bm
+                JOIN batches b ON b.batch_id = bm.batch_id
+                WHERE bm.lot_id = %s
+            """, (mix_lot_id,))
+            consumers = [r[0] for r in cursor.fetchall()]
+            if consumers:
+                logging.info(f"Batch ID {batch_id}: output lot used by {consumers}; refusing to delete.")
+                return ("consumed", consumers)
 
 
 
@@ -1069,10 +1085,9 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
         # ADDED: quantity-edit-desync fix — reconcile what the batch consumed and produced,
         # inside this same transaction. Inputs FIRST: _reconcile_mix_output_lot derives the
         # output lot's cost_per_unit from batch_materials, so it must see adjusted inputs.
-        if material_adjustments:
-            # explicit per-material override (the user typed quantities on the edit form)
-            _apply_material_adjustments(db, cursor, batch_id, material_adjustments, lot_selections)
-        elif reconcile_materials and "quantity" in field and old_quantity:
+        # Scale first, skipping overridden materials: an override used to switch scaling off for the
+        # WHOLE batch, so editing qty 10->20 plus Matcha left Sugar sized for 10.
+        if reconcile_materials and "quantity" in field and old_quantity:
             # the DEFAULT path, and the heart of this fix. Reconciliation used to happen only if
             # the user ticked "Also adjust raw material deductions" on the edit form — unchecked
             # by default. Every one of the 8 desynced production batches is someone editing a
@@ -1081,7 +1096,11 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
             new_q = float(field["quantity"])
             old_q = float(old_quantity)
             if old_q > 0 and abs(new_q - old_q) > 1e-12:
-                _scale_batch_material_rows(db, cursor, batch_id, new_q / old_q)
+                _scale_batch_material_rows(db, cursor, batch_id, new_q / old_q,
+                                           skip=material_adjustments or {})
+        if material_adjustments:
+            # explicit per-material override (the user typed quantities on the edit form)
+            _apply_material_adjustments(db, cursor, batch_id, material_adjustments, lot_selections)
 
         if "quantity" in field:
             _reconcile_mix_output_lot(db, cursor, batch_id, field["quantity"])
@@ -2049,7 +2068,7 @@ def _apply_material_adjustments(db, cursor, batch_id, new_quantities: dict, lot_
     return True
 
 
-def _scale_batch_material_rows(db, cursor, batch_id, ratio):
+def _scale_batch_material_rows(db, cursor, batch_id, ratio, skip=()):
     """Scale a batch's usage of every material by `ratio`. Uses the CALLER's transaction.
 
     ADDED: quantity-edit-desync fix — the automatic path for a quantity edit, where the inputs
@@ -2064,6 +2083,8 @@ def _scale_batch_material_rows(db, cursor, batch_id, ratio):
     """, (batch_id,))
     totals = cursor.fetchall()
     for material_id, used in totals:
+        if material_id in skip:  # the caller sets this one explicitly
+            continue
         _set_material_usage(db, cursor, batch_id, material_id, float(used or 0) * ratio)
 
     logging.info(f"Scaled {len(totals)} materials for batch {batch_id} by ratio {ratio}")

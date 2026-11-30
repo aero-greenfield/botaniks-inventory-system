@@ -2145,6 +2145,14 @@ def delete_batch_route(batch_id):
             title="Delete Failed",
             message="This batch can't be deleted because it's still part of a shipment. Remove it from the shipment first, then delete the batch.",
         ), 409
+    if isinstance(result, tuple) and result[0] == "consumed":
+        return render_template('error.html',
+            title="Delete Failed",
+            message=(f"This component batch can't be deleted: its output was already used by "
+                     f"{', '.join(map(str, result[1]))}. To fix its ingredients, use Edit Batch → "
+                     f"Adjust deductions. To remove it, delete the batches that used it first."),
+            back_link=True, back_link_url=f"/edit-batch/{batch_id}", back_link_label="Go back to Edit Batch"
+        ), 409
     if not result:
         return render_template('error.html',
             title="Delete Failed",

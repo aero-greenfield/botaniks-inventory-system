@@ -1197,6 +1197,43 @@ def test_quantity_edit_up_refused_when_input_stock_insufficient(make_material, m
     assert _lot_qty(db, out_lot)[0] == 4000
 
 
+def test_quantity_edit_with_one_override_still_scales_the_other_materials(make_material, make_lot, make_recipe, db):
+    # Qty 10 -> 20 plus a typed Matcha value used to skip scaling entirely: Sugar stayed sized for 10.
+    matcha, sugar = make_material("Matcha"), make_material("Sugar")
+    m_lot, s_lot = make_lot(matcha, 1000), make_lot(sugar, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10},
+                          {"material_name": "Sugar", "quantity_needed": 20}])
+    bid = add_to_batches("Latte", 10, batch_number="OVR1",
+                         lot_selections={matcha: [{"lot_id": m_lot, "qty": 100}],
+                                         sugar: [{"lot_id": s_lot, "qty": 200}]})
+
+    assert update_batch(bid, quantity=20, material_adjustments={matcha: 250}) is True
+
+    used = {m: q for m, _, q in _bm_rows(db, bid)}
+    assert used == {matcha: 250, sugar: 400}                     # override kept, Sugar scaled x2
+    assert _lot_qty(db, m_lot)[0] == 750 and _lot_qty(db, s_lot)[0] == 600
+
+
+def test_delete_refused_for_component_whose_output_was_used(make_material, make_lot, make_recipe, db):
+    # Deleting it zeroed the output lot under the finished batch that used it (FTC261123C1 in prod).
+    bid, mid, lid = _kg_mix(make_material, make_lot, make_recipe, qty=4, stock=100000)
+    out_lot = _mix_lot_for(db, "KgMix")
+    make_recipe("FinishedKg", [{"material_name": "KgMix", "quantity_needed": 1000, "unit": "kg"}])
+    add_to_batches("FinishedKg", 1, batch_number="FIN1",
+                   lot_selections={get_raw_material("KgMix")[0]: [{"lot_id": out_lot, "qty": 1000}]})
+
+    realloc = get_batch_materials_for_reallocation(bid)
+    assert delete_batch(bid, materials_to_reallocate=realloc, reallocate=True) == ("consumed", ["FIN1"])
+    assert get_batch_by_id(bid) is not None                      # still there
+    assert _lot_qty(db, out_lot)[0] == 3000                      # output lot untouched
+    assert _lot_qty(db, lid)[0] == 96000                         # inputs NOT restored
+
+
+def test_unused_component_can_still_be_deleted(make_material, make_lot, make_recipe, db):
+    bid, mid, lid = _kg_mix(make_material, make_lot, make_recipe, qty=4, stock=100000)
+    assert delete_batch(bid) is True
+
+
 def test_quantity_edit_refused_below_what_was_already_consumed(make_material, make_lot, make_recipe, db):
     bid, mid, lid = _kg_mix(make_material, make_lot, make_recipe, qty=4, stock=100000)
     out_lot = _mix_lot_for(db, "KgMix")
