@@ -1544,3 +1544,86 @@ def test_stock_precheck_agrees_with_fallback_lots(make_material, make_lot, make_
     bid = add_to_batches("Latte", 1, batch_number="RQ7", lot_selections={mid: [{"lot_id": lot1, "qty": 10}]})
     assert check_batch_materials_stock(bid, {mid: 60}) is True     # lot1 empty, other lot covers
     assert check_batch_materials_stock(bid, {mid: 500}) is False
+
+
+# --- guarded deductions: another request drains a lot between our check and our UPDATE ---------
+# SQLite can't run two writers at once, so the race is staged: the guard is unit-tested directly,
+# and each call site is tested with the guard forced to report "drained".
+
+def test_guarded_deduct_refuses_a_lot_that_no_longer_covers(make_material, make_lot, db):
+    lid = make_lot(make_material("Matcha"), 2000)
+    cur = db.cursor()
+    assert batches_mod._deduct_from_lot(db, cur, lid, 8000) is False   # was a blind -6000 before
+    assert _lot_qty(db, lid)[0] == 2000
+
+
+def test_guarded_deduct_takes_a_lot_filled_to_exactly_its_stock(make_material, make_lot, db):
+    # The picker fills a lot to its exact stock through a JS float, landing a hair above it.
+    lid = make_lot(make_material("Matcha"), 1234.5678)
+    cur = db.cursor()
+    assert batches_mod._deduct_from_lot(db, cur, lid, 1234.5678 + 0.002) is False   # past tolerance
+    assert batches_mod._deduct_from_lot(db, cur, lid, 1234.5678 + 1e-9) is True     # within it
+
+
+def _drain_on_deduct(monkeypatch, n):
+    """Make the n-th guarded deduct (1-based) find its lot drained by another request."""
+    real, calls = batches_mod._deduct_from_lot, {"n": 0}
+
+    def fake(db, cur, lot_id, qty):
+        calls["n"] += 1
+        return False if calls["n"] == n else real(db, cur, lot_id, qty)
+    monkeypatch.setattr(batches_mod, "_deduct_from_lot", fake)
+
+
+def test_create_batch_rolls_back_every_lot_when_a_later_lot_is_drained(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    matcha, sugar = make_material("Matcha"), make_material("Sugar")
+    m_lot, s_lot = make_lot(matcha, 1000), make_lot(sugar, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10},
+                          {"material_name": "Sugar", "quantity_needed": 20}])
+    _drain_on_deduct(monkeypatch, 2)            # first lot deducts, the second is gone
+
+    with pytest.raises(ValueError, match="another batch used it"):
+        add_to_batches("Latte", 10, batch_number="RACE1",
+                       lot_selections={matcha: [{"lot_id": m_lot, "qty": 100}],
+                                       sugar: [{"lot_id": s_lot, "qty": 200}]})
+
+    assert _lot_qty(db, m_lot)[0] == 1000 and _lot_qty(db, s_lot)[0] == 1000
+    cur = db.cursor()
+    db.execute(cur, "SELECT COUNT(*) FROM batches WHERE batch_number = %s", ("RACE1",))
+    assert cur.fetchone()[0] == 0
+
+
+def test_promotion_records_why_when_a_lot_is_drained_mid_promote(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    # Raising here would land in promote_planned_batches' catch-all, which logs and moves on:
+    # the batch would sit Planned with no reason shown and retry forever.
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 1, batch_number="RACE2", planned_completion_date=PAST,
+                         batch_type="finished", deduction_mode="deferred", lot_selections=None)
+    _drain_on_deduct(monkeypatch, 1)
+
+    promote_planned_batches()
+
+    status, reason = _batch_status(db, bid)
+    assert status == "Planned"
+    assert reason and "another batch used it" in reason
+    assert _lot_qty(db, lid)[0] == 100 and _bm_rows(db, bid) == []
+
+
+def test_quantity_edit_refused_when_a_lot_is_drained_mid_save(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 10, batch_number="RACE3", lot_selections={mid: [{"lot_id": lid, "qty": 100}]})
+    _drain_on_deduct(monkeypatch, 1)
+
+    with pytest.raises(BatchReconcileError, match="another batch used it"):
+        update_batch(bid, quantity=20)
+
+    assert float(get_batch_by_id(bid)[2]) == 10
+    assert _bm_rows(db, bid) == [(mid, lid, 100.0)]
+    assert _lot_qty(db, lid)[0] == 900

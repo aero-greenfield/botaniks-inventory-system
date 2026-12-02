@@ -75,6 +75,23 @@ def _quantities_match(a, b):
     return abs(float(a) - float(b)) <= _QTY_EPSILON_G
 
 
+def _deduct_from_lot(db, cursor, lot_id, qty):
+    """Take `qty` from a lot only if the lot still covers it (same tolerance as _covers).
+    Returns False, writing nothing, when it doesn't.
+
+    The callers check stock with a SELECT first, but another request (prod runs 2 workers) can
+    deduct from the same lot between that SELECT and this UPDATE. A blind `quantity - qty` then
+    drives the lot negative and exhaust_lot_if_depleted silently zeroes it, so batch_materials
+    records more than the lot ever held. Doing the check in the UPDATE's WHERE closes that gap:
+    Postgres re-evaluates the WHERE against the committed row after waiting for the other writer.
+    """
+    db.execute(cursor, """
+        UPDATE raw_material_lots SET quantity = quantity - %s
+        WHERE lot_id = %s AND quantity + %s >= %s
+    """, (qty, lot_id, _QTY_EPSILON_G, qty))
+    return cursor.rowcount == 1
+
+
 # ========================
 # BATCHES FUNCTIONS
 # ========================
@@ -477,16 +494,21 @@ def add_to_batches(product_name, quantity, notes=None, batch_number=None, deduct
                     # if we pass all validation, then we can do the deduction from the lots and materials.
 
                     # deduct immediately after validation passes for this lot
-                    db.execute(cursor, """
-                        UPDATE raw_material_lots
-                        SET quantity = quantity - %s
-                        WHERE lot_id = %s
-                    """, (deduct_qty, lot_id))
-                    #deduction
+                    if allow_negative:
+                        # the override may overdraw on purpose, so no stock guard here
+                        db.execute(cursor, """
+                            UPDATE raw_material_lots
+                            SET quantity = quantity - %s
+                            WHERE lot_id = %s
+                        """, (deduct_qty, lot_id))
+                        deducted = cursor.rowcount == 1
+                    else:
+                        deducted = _deduct_from_lot(db, cursor, lot_id, deduct_qty)
 
-                    if cursor.rowcount == 0:
-                        raise ValueError(f"Lot {lot_id} not found during deduction.")
-                    #deduciton validation
+                    if not deducted:
+                        # the except below rolls back every lot already deducted for this batch
+                        raise ValueError(f"Lot {lot_id} for material {material_name} no longer covers "
+                                         f"{deduct_qty}: another batch used it while this one was saving.")
 
                     # if the deduction left only a negligible residual, exhaust the lot
                     exhaust_lot_if_depleted(db, cursor, lot_id)
@@ -1511,12 +1533,18 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
             material_id = row['material_id']
             for lot_id, take, cost in all_allocations[material_id]:
 
-                # deduct the allocated quantity from this specific lot
-                db.execute(cursor, """
-                    UPDATE raw_material_lots
-                    SET quantity = quantity - %s
-                    WHERE lot_id = %s
-                """, (take, lot_id))
+                # deduct the allocated quantity from this specific lot. If another request drained
+                # it since PASS 1, fail the same way PASS 1 does: undo everything (claim included)
+                # and record why, rather than raising into the generic handler, which logs only.
+                if not _deduct_from_lot(db, cursor, lot_id, take):
+                    failure_reason = (
+                        f"Lot {lot_id} for '{row['material_name']}' no longer has {float(take):g} available: "
+                        f"another batch used it while this one was being promoted."
+                    )
+                    db.rollback()
+                    _record_promotion_failure(db, cursor, batch_id, failure_reason)
+                    logging.warning(f"Batch {batch_id} could not promote: {failure_reason}")
+                    return 'failed', failure_reason
 
                 # if the deduction left only a negligible residual, exhaust the lot
                 exhaust_lot_if_depleted(db, cursor, lot_id)
@@ -2031,9 +2059,11 @@ def _set_material_usage(db, cursor, batch_id, material_id, new_total, preferred_
 
     row_for_lot = {lot_id: (bm_id, used) for bm_id, lot_id, used in rows if lot_id}
     for lot_id, amount in takes.items():
-        db.execute(cursor, """
-            UPDATE raw_material_lots SET quantity = quantity - %s WHERE lot_id = %s
-        """, (amount, lot_id))
+        if not _deduct_from_lot(db, cursor, lot_id, amount):
+            # every caller rolls back on BatchReconcileError, undoing the takes already written
+            raise BatchReconcileError(
+                f"Lot {lot_id} no longer has {amount:g} available: another batch used it while "
+                f"this edit was saving. Reload the page and try again.")
         exhaust_lot_if_depleted(db, cursor, lot_id)
         if lot_id in row_for_lot:
             bm_id, used = row_for_lot[lot_id]
