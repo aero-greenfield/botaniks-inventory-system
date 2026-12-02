@@ -75,6 +75,23 @@ def _quantities_match(a, b):
     return abs(float(a) - float(b)) <= _QTY_EPSILON_G
 
 
+def _deduct_from_lot(db, cursor, lot_id, qty):
+    """Take `qty` from a lot only if the lot still covers it (same tolerance as _covers).
+    Returns False, writing nothing, when it doesn't.
+
+    The callers check stock with a SELECT first, but another request (prod runs 2 workers) can
+    deduct from the same lot between that SELECT and this UPDATE. A blind `quantity - qty` then
+    drives the lot negative and exhaust_lot_if_depleted silently zeroes it, so batch_materials
+    records more than the lot ever held. Doing the check in the UPDATE's WHERE closes that gap:
+    Postgres re-evaluates the WHERE against the committed row after waiting for the other writer.
+    """
+    db.execute(cursor, """
+        UPDATE raw_material_lots SET quantity = quantity - %s
+        WHERE lot_id = %s AND quantity + %s >= %s
+    """, (qty, lot_id, _QTY_EPSILON_G, qty))
+    return cursor.rowcount == 1
+
+
 # ========================
 # BATCHES FUNCTIONS
 # ========================
@@ -341,6 +358,13 @@ def add_to_batches(product_name, quantity, notes=None, batch_number=None, deduct
                 "A material may have been deleted — please recreate it or update the recipe."
             )
 
+        # Lot picks come from the browser: a zero/negative/NaN qty would ADD stock to that lot while the
+        # per-material sum still matched. Checked before anything is stored (deferred batches keep the JSON).
+        for lot_list in (lot_selections or {}).values():
+            for lot in lot_list:
+                if not float(lot['qty']) > 0:
+                    raise ValueError(f"Lot {lot.get('lot_id')} has a non-positive quantity.")
+
         # Determine status and date_completed based on whether a planned date was given
         if planned_completion_date:
             status = 'Planned'
@@ -470,16 +494,21 @@ def add_to_batches(product_name, quantity, notes=None, batch_number=None, deduct
                     # if we pass all validation, then we can do the deduction from the lots and materials.
 
                     # deduct immediately after validation passes for this lot
-                    db.execute(cursor, """
-                        UPDATE raw_material_lots
-                        SET quantity = quantity - %s
-                        WHERE lot_id = %s
-                    """, (deduct_qty, lot_id))
-                    #deduction
+                    if allow_negative:
+                        # the override may overdraw on purpose, so no stock guard here
+                        db.execute(cursor, """
+                            UPDATE raw_material_lots
+                            SET quantity = quantity - %s
+                            WHERE lot_id = %s
+                        """, (deduct_qty, lot_id))
+                        deducted = cursor.rowcount == 1
+                    else:
+                        deducted = _deduct_from_lot(db, cursor, lot_id, deduct_qty)
 
-                    if cursor.rowcount == 0:
-                        raise ValueError(f"Lot {lot_id} not found during deduction.")
-                    #deduciton validation
+                    if not deducted:
+                        # the except below rolls back every lot already deducted for this batch
+                        raise ValueError(f"Lot {lot_id} for material {material_name} no longer covers "
+                                         f"{deduct_qty}: another batch used it while this one was saving.")
 
                     # if the deduction left only a negligible residual, exhaust the lot
                     exhaust_lot_if_depleted(db, cursor, lot_id)
@@ -734,6 +763,8 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
     Deletes a batch from batches.
     Optionally reallocates raw materials back into inventory.
     materials_to_reallocate: list of dicts with keys 'material_id', 'quantity_used', 'material_name' for each material to reallocate back to inventory. Only used if reallocate is True.
+    Returns True on success, None on error, "shipped" if on a shipment, or
+    ("consumed", [batch_numbers]) if it is a component whose output other batches used.
     """
 
     db = get_db_connection()
@@ -765,6 +796,20 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
             logging.info(f"Batch ID {batch_id} is referenced by a shipment; refusing to delete.")
             return "shipped"
 
+        # A component whose output lot other batches drew from can't be deleted: zeroing the lot
+        # orphans their usage, and a later restore from those batches revives a lot that never
+        # existed (production: FTC261123C1). Returns the consuming batch numbers for the message.
+        if batch_type == 'mix' and mix_lot_id:
+            db.execute(cursor, """
+                SELECT DISTINCT b.batch_number FROM batch_materials bm
+                JOIN batches b ON b.batch_id = bm.batch_id
+                WHERE bm.lot_id = %s
+            """, (mix_lot_id,))
+            consumers = [r[0] for r in cursor.fetchall()]
+            if consumers:
+                logging.info(f"Batch ID {batch_id}: output lot used by {consumers}; refusing to delete.")
+                return ("consumed", consumers)
+
 
 
 
@@ -774,7 +819,9 @@ def delete_batch(batch_id, materials_to_reallocate=None, reallocate=False):
             #get batch material info from batch id
 
 
-            for mat in materials_to_reallocate: #for each material to reallocate, add back to stock level
+            # One entry per material: the edit page posts one checkbox per LOT row, all carrying the
+            # material_id, and each entry below restores ALL of that material's lots — so a repeat restored twice.
+            for mat in {m['material_id']: m for m in materials_to_reallocate}.values():
                 material_id = mat['material_id']
                 material_name = mat['material_name']
 
@@ -1046,7 +1093,12 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
                 # reality instead of against the already-corrupted column.
                 old_quantity = float(materials_basis_quantity)
             else:
-                db.execute(cursor, "SELECT quantity FROM batches WHERE batch_id = %s", (batch_id,))
+                sql = "SELECT quantity FROM batches WHERE batch_id = %s"
+                if db.is_postgres:
+                    # a concurrent edit of this batch (a double-clicked Save) waits here and then
+                    # scales from the quantity the first one wrote, instead of scaling twice
+                    sql += " FOR UPDATE"
+                db.execute(cursor, sql, (batch_id,))
                 _row = cursor.fetchone()
                 old_quantity = float(_row[0]) if _row and _row[0] is not None else None
 
@@ -1060,10 +1112,9 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
         # ADDED: quantity-edit-desync fix — reconcile what the batch consumed and produced,
         # inside this same transaction. Inputs FIRST: _reconcile_mix_output_lot derives the
         # output lot's cost_per_unit from batch_materials, so it must see adjusted inputs.
-        if material_adjustments:
-            # explicit per-material override (the user typed quantities on the edit form)
-            _apply_material_adjustments(db, cursor, batch_id, material_adjustments, lot_selections)
-        elif reconcile_materials and "quantity" in field and old_quantity:
+        # Scale first, skipping overridden materials: an override used to switch scaling off for the
+        # WHOLE batch, so editing qty 10->20 plus Matcha left Sugar sized for 10.
+        if reconcile_materials and "quantity" in field and old_quantity:
             # the DEFAULT path, and the heart of this fix. Reconciliation used to happen only if
             # the user ticked "Also adjust raw material deductions" on the edit form — unchecked
             # by default. Every one of the 8 desynced production batches is someone editing a
@@ -1072,7 +1123,11 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
             new_q = float(field["quantity"])
             old_q = float(old_quantity)
             if old_q > 0 and abs(new_q - old_q) > 1e-12:
-                _scale_batch_material_rows(db, cursor, batch_id, new_q / old_q)
+                _scale_batch_material_rows(db, cursor, batch_id, new_q / old_q,
+                                           skip=material_adjustments or {})
+        if material_adjustments:
+            # explicit per-material override (the user typed quantities on the edit form)
+            _apply_material_adjustments(db, cursor, batch_id, material_adjustments, lot_selections)
 
         if "quantity" in field:
             _reconcile_mix_output_lot(db, cursor, batch_id, field["quantity"])
@@ -1312,6 +1367,7 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
     Exceptions propagate; the caller rolls back.
     """
     batch_id, batch_number, product_name, quantity, batch_type, planned_lot_selections_json, deduction_mode = batch
+    quantity = float(quantity)  # NUMERIC column -> Decimal on Postgres; float * Decimal raises TypeError
     now = business_today().strftime('%Y-%m-%d')
 
     # a finished/mix batch only owes a deduction here if the user chose to defer it. Rows
@@ -1451,7 +1507,7 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
                 for lot_id, lot_qty, cost in lots:
                     if remaining <= 0:
                         break
-                    take = min(lot_qty, remaining)
+                    take = min(float(lot_qty), remaining)
                     allocations.append((lot_id, take, cost))
                     remaining -= take
 
@@ -1482,12 +1538,18 @@ def _promote_one(db, cursor, batch, completion_date, lot_date):
             material_id = row['material_id']
             for lot_id, take, cost in all_allocations[material_id]:
 
-                # deduct the allocated quantity from this specific lot
-                db.execute(cursor, """
-                    UPDATE raw_material_lots
-                    SET quantity = quantity - %s
-                    WHERE lot_id = %s
-                """, (take, lot_id))
+                # deduct the allocated quantity from this specific lot. If another request drained
+                # it since PASS 1, fail the same way PASS 1 does: undo everything (claim included)
+                # and record why, rather than raising into the generic handler, which logs only.
+                if not _deduct_from_lot(db, cursor, lot_id, take):
+                    failure_reason = (
+                        f"Lot {lot_id} for '{row['material_name']}' no longer has {float(take):g} available: "
+                        f"another batch used it while this one was being promoted."
+                    )
+                    db.rollback()
+                    _record_promotion_failure(db, cursor, batch_id, failure_reason)
+                    logging.warning(f"Batch {batch_id} could not promote: {failure_reason}")
+                    return 'failed', failure_reason
 
                 # if the deduction left only a negligible residual, exhaust the lot
                 exhaust_lot_if_depleted(db, cursor, lot_id)
@@ -2002,9 +2064,11 @@ def _set_material_usage(db, cursor, batch_id, material_id, new_total, preferred_
 
     row_for_lot = {lot_id: (bm_id, used) for bm_id, lot_id, used in rows if lot_id}
     for lot_id, amount in takes.items():
-        db.execute(cursor, """
-            UPDATE raw_material_lots SET quantity = quantity - %s WHERE lot_id = %s
-        """, (amount, lot_id))
+        if not _deduct_from_lot(db, cursor, lot_id, amount):
+            # every caller rolls back on BatchReconcileError, undoing the takes already written
+            raise BatchReconcileError(
+                f"Lot {lot_id} no longer has {amount:g} available: another batch used it while "
+                f"this edit was saving. Reload the page and try again.")
         exhaust_lot_if_depleted(db, cursor, lot_id)
         if lot_id in row_for_lot:
             bm_id, used = row_for_lot[lot_id]
@@ -2039,7 +2103,7 @@ def _apply_material_adjustments(db, cursor, batch_id, new_quantities: dict, lot_
     return True
 
 
-def _scale_batch_material_rows(db, cursor, batch_id, ratio):
+def _scale_batch_material_rows(db, cursor, batch_id, ratio, skip=()):
     """Scale a batch's usage of every material by `ratio`. Uses the CALLER's transaction.
 
     ADDED: quantity-edit-desync fix — the automatic path for a quantity edit, where the inputs
@@ -2054,6 +2118,8 @@ def _scale_batch_material_rows(db, cursor, batch_id, ratio):
     """, (batch_id,))
     totals = cursor.fetchall()
     for material_id, used in totals:
+        if material_id in skip:  # the caller sets this one explicitly
+            continue
         _set_material_usage(db, cursor, batch_id, material_id, float(used or 0) * ratio)
 
     logging.info(f"Scaled {len(totals)} materials for batch {batch_id} by ratio {ratio}")

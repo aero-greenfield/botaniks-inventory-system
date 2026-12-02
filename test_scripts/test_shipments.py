@@ -15,12 +15,12 @@ from services.shipments import (
 @pytest.fixture
 def make_ready_batch(db):
     """Insert a produced (Ready) standard batch directly; returns batch_id."""
-    def _make(name, qty):
+    def _make(name, qty, batch_type='standard'):
         cur = db.cursor()
         db.execute(cur, """
             INSERT INTO batches (product_name, quantity, status, batch_number, batch_type)
-            VALUES (%s, %s, 'Ready', %s, 'standard')
-        """, (name, qty, name))
+            VALUES (%s, %s, 'Ready', %s, %s)
+        """, (name, qty, name, batch_type))
         bid = db.get_last_insert_id(cur)
         db.commit()
         return bid
@@ -181,3 +181,25 @@ def test_buyer_fields_round_trip(make_ready_batch):
     update_shipment(s, carrier="FedEx", tracking_number=None)
     ship = get_shipment_by_id(s)['shipment']
     assert (ship['buyer_name'], ship['carrier'], ship['tracking_number']) == ("Acme", "FedEx", None)
+
+
+# --- components (mix batches) are consumed in production, never shipped ---------------------
+# Shipping one marked it Shipped while its output lot kept the full quantity: counted twice.
+
+def test_component_batch_cannot_be_shipped(make_ready_batch, db):
+    comp = make_ready_batch("COMP", 10, batch_type="mix")
+    with pytest.raises(ValueError, match="component"):
+        create_shipment({comp: 5})
+    assert _status(db, comp) == "Ready" and _remaining(db, comp) == 10
+    cur = db.cursor()
+    db.execute(cur, "SELECT COUNT(*) FROM shipments")
+    assert cur.fetchone()[0] == 0
+
+
+def test_component_batch_cannot_be_added_to_a_shipment(make_ready_batch, db):
+    a = make_ready_batch("A", 10)
+    comp = make_ready_batch("COMP", 10, batch_type="mix")
+    s = create_shipment({a: 5})
+    with pytest.raises(ValueError, match="component"):
+        update_shipment(s, lines={a: 5, comp: 5})
+    assert _remaining(db, comp) == 10 and _remaining(db, a) == 5

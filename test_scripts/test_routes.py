@@ -842,3 +842,61 @@ def test_shipping_contacts_pages(client, auth, db):
     assert create_contact_resp.status_code == 302
     page = client.get("/shipments/new", headers=auth).data
     assert b'id="contact-picker"' in page and b'data-name="Beta"' in page
+
+
+def test_delete_route_refuses_used_component_and_names_its_users(client, auth, db, make_material, make_lot, make_recipe):
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 10000)
+    make_recipe("Comp", [{"material_name": "Matcha", "quantity_needed": 1000}],
+                batch_type="mix", product_unit="kg", product_dimension="mass")
+    bid = add_to_batches("Comp", 2, batch_number="C1", batch_type="mix",
+                         lot_selections={mid: [{"lot_id": lid, "qty": 2000}]})
+    cur = db.cursor()
+    db.execute(cur, "SELECT lot_id FROM raw_material_lots WHERE lot_number = %s", ("MIX-BATCH-C1",))
+    out_lot = cur.fetchone()[0]
+    make_recipe("Fin", [{"material_name": "Comp", "quantity_needed": 1000, "unit": "kg"}], batch_type="finished")
+    add_to_batches("Fin", 1, batch_number="FIN9",
+                   lot_selections={get_raw_material("Comp")[0]: [{"lot_id": out_lot, "qty": 1000}]})
+
+    resp = client.post(f"/edit-batch/{bid}/delete", data={"reallocate_all": "1"}, headers=auth)
+    assert resp.status_code == 409
+    assert b"FIN9" in resp.data
+    assert get_batch_by_id(bid) is not None
+
+
+# --- Weight/Count switch: lot quantities are bare base-unit numbers, so it would misread them ---
+def _dimension(db, material_id):
+    cur = db.cursor()
+    db.execute(cur, "SELECT dimension FROM raw_materials WHERE material_id = %s", (material_id,))
+    return cur.fetchone()[0]
+
+
+def test_weight_count_switch_refused_once_material_has_lots(client, auth, make_material, make_lot, db):
+    mid = make_material("Matcha")
+    make_lot(mid, 5000)
+    resp = client.post(f"/edit-material/{mid}/update-details", headers=auth,
+                       data=_material_form(material_type="count", unit="bag"))
+    assert resp.status_code == 409
+    assert _dimension(db, mid) == "mass"
+
+
+def test_weight_count_switch_allowed_before_any_lots(client, auth, make_material, db):
+    mid = make_material("Matcha")
+    resp = client.post(f"/edit-material/{mid}/update-details", headers=auth,
+                       data=_material_form(material_type="count", unit="bag"))
+    assert resp.status_code == 302
+    assert _dimension(db, mid) == "count"
+
+
+def test_new_shipment_page_does_not_offer_components(client, auth, make_material, make_lot, make_recipe):
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 10000)
+    make_recipe("Comp", [{"material_name": "Matcha", "quantity_needed": 1000}],
+                batch_type="mix", product_unit="kg", product_dimension="mass")
+    make_recipe("Tin", [{"material_name": "Matcha", "quantity_needed": 10}])
+    add_to_batches("Comp", 2, batch_number="COMPX", batch_type="mix",
+                   lot_selections={mid: [{"lot_id": lid, "qty": 2000}]})
+    add_to_batches("Tin", 5, batch_number="TINX", lot_selections={mid: [{"lot_id": lid, "qty": 50}]})
+
+    resp = client.get("/shipments/new", headers=auth)
+    assert b"TINX" in resp.data and b"COMPX" not in resp.data

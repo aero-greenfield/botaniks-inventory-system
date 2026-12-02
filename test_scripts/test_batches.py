@@ -75,6 +75,18 @@ def test_standard_batch_deducts_from_lot(make_material, make_lot, make_recipe, d
     assert len(mats) == 1 and mats[0][1] == 20  # quantity_used
 
 
+def test_negative_lot_pick_is_rejected(make_material, make_lot, make_recipe, db):
+    # {A: 150, B: -50} sums to the 100 needed, so it passed — and lot B GAINED 50 g.
+    mid = make_material("Matcha")
+    a = make_lot(mid, 200, lot_number="A")
+    b = make_lot(mid, 10, lot_number="B")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 100}])
+    with pytest.raises(ValueError):
+        add_to_batches("Latte", 1, batch_number="NEG1",
+                       lot_selections={mid: [{"lot_id": a, "qty": 150}, {"lot_id": b, "qty": -50}]})
+    assert _lot_qty(db, a)[0] == 200 and _lot_qty(db, b)[0] == 10
+
+
 def test_over_allocation_sum_mismatch_raises(make_material, make_lot, make_recipe):
     mid = make_material("Matcha")
     lid = make_lot(mid, 100)
@@ -632,6 +644,25 @@ def test_stale_snapshot_cannot_duplicate_an_immediate_mix_output_lot(monkeypatch
     assert _lot_qty(db, lid)[0] == 80  # deducted once, at creation
 
 
+def test_deferred_promotion_handles_decimal_quantity(monkeypatch, make_material, make_lot, make_recipe, db):
+    # Postgres returns batches.quantity (NUMERIC) as Decimal; SQLite returns float, so the suite never
+    # saw `float * Decimal` raise TypeError — every deferred batch would sit Planned forever on prod.
+    from decimal import Decimal
+    mid = make_material("Matcha")
+    old = make_lot(mid, 20, received_date="2024-01-01", lot_number="OLD")
+    new = make_lot(mid, 20, received_date="2024-03-01", lot_number="NEW")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 30}])
+    bid = add_to_batches("Latte", 1, batch_number="DEC1", planned_completion_date=PAST,
+                         batch_type="finished", deduction_mode="deferred", lot_selections=None)
+
+    rows = [r[:3] + (Decimal(str(r[3])),) + r[4:] for r in _capture_overdue()]  # as psycopg2 returns it
+    _replay_stale(monkeypatch, rows)
+    promote_planned_batches()
+
+    assert _batch_status(db, bid)[0] == "Ready"
+    assert _lot_qty(db, old)[0] == 0 and _lot_qty(db, new)[0] == 10  # FIFO across two lots
+
+
 def test_promotion_is_idempotent_when_called_twice(make_material, make_lot, make_recipe, db):
     mid = make_material("Matcha")
     lid = make_lot(mid, 100)
@@ -925,6 +956,22 @@ def test_delete_batch_reallocation_reactivates_exhausted_lot(make_material, make
     assert _lot_qty(db, lid) == (20, "active")  # restored and reactivated
 
 
+def test_delete_batch_restores_once_when_material_is_listed_per_lot(make_material, make_lot, make_recipe, db):
+    # The edit page posts one checkbox per LOT row, each carrying the material_id. Ticking both rows of a
+    # two-lot material listed it twice, and each entry restored ALL its lots: 100 g came back as 200 g.
+    mid = make_material("Matcha")
+    a = make_lot(mid, 60, lot_number="A")
+    b = make_lot(mid, 40, lot_number="B")
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 100}])
+    bid = add_to_batches("Latte", 1, batch_number="D4",
+                         lot_selections={mid: [{"lot_id": a, "qty": 60}, {"lot_id": b, "qty": 40}]})
+
+    per_lot = [{"material_id": mid, "material_name": "Matcha", "quantity_used": 60},
+               {"material_id": mid, "material_name": "Matcha", "quantity_used": 40}]
+    assert delete_batch(bid, materials_to_reallocate=per_lot, reallocate=True) is True
+    assert _lot_qty(db, a)[0] == 60 and _lot_qty(db, b)[0] == 40  # NOT 120 / 80
+
+
 def test_delete_batch_without_reallocation_leaves_stock_deducted(make_material, make_lot, make_recipe, db):
     mid = make_material("Matcha")
     lid = make_lot(mid, 100)
@@ -1148,6 +1195,43 @@ def test_quantity_edit_up_refused_when_input_stock_insufficient(make_material, m
     assert _bm_rows(db, bid) == [(mid, lid, 4000.0)]
     assert _lot_qty(db, lid)[0] == 1000
     assert _lot_qty(db, out_lot)[0] == 4000
+
+
+def test_quantity_edit_with_one_override_still_scales_the_other_materials(make_material, make_lot, make_recipe, db):
+    # Qty 10 -> 20 plus a typed Matcha value used to skip scaling entirely: Sugar stayed sized for 10.
+    matcha, sugar = make_material("Matcha"), make_material("Sugar")
+    m_lot, s_lot = make_lot(matcha, 1000), make_lot(sugar, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10},
+                          {"material_name": "Sugar", "quantity_needed": 20}])
+    bid = add_to_batches("Latte", 10, batch_number="OVR1",
+                         lot_selections={matcha: [{"lot_id": m_lot, "qty": 100}],
+                                         sugar: [{"lot_id": s_lot, "qty": 200}]})
+
+    assert update_batch(bid, quantity=20, material_adjustments={matcha: 250}) is True
+
+    used = {m: q for m, _, q in _bm_rows(db, bid)}
+    assert used == {matcha: 250, sugar: 400}                     # override kept, Sugar scaled x2
+    assert _lot_qty(db, m_lot)[0] == 750 and _lot_qty(db, s_lot)[0] == 600
+
+
+def test_delete_refused_for_component_whose_output_was_used(make_material, make_lot, make_recipe, db):
+    # Deleting it zeroed the output lot under the finished batch that used it (FTC261123C1 in prod).
+    bid, mid, lid = _kg_mix(make_material, make_lot, make_recipe, qty=4, stock=100000)
+    out_lot = _mix_lot_for(db, "KgMix")
+    make_recipe("FinishedKg", [{"material_name": "KgMix", "quantity_needed": 1000, "unit": "kg"}])
+    add_to_batches("FinishedKg", 1, batch_number="FIN1",
+                   lot_selections={get_raw_material("KgMix")[0]: [{"lot_id": out_lot, "qty": 1000}]})
+
+    realloc = get_batch_materials_for_reallocation(bid)
+    assert delete_batch(bid, materials_to_reallocate=realloc, reallocate=True) == ("consumed", ["FIN1"])
+    assert get_batch_by_id(bid) is not None                      # still there
+    assert _lot_qty(db, out_lot)[0] == 3000                      # output lot untouched
+    assert _lot_qty(db, lid)[0] == 96000                         # inputs NOT restored
+
+
+def test_unused_component_can_still_be_deleted(make_material, make_lot, make_recipe, db):
+    bid, mid, lid = _kg_mix(make_material, make_lot, make_recipe, qty=4, stock=100000)
+    assert delete_batch(bid) is True
 
 
 def test_quantity_edit_refused_below_what_was_already_consumed(make_material, make_lot, make_recipe, db):
@@ -1460,3 +1544,86 @@ def test_stock_precheck_agrees_with_fallback_lots(make_material, make_lot, make_
     bid = add_to_batches("Latte", 1, batch_number="RQ7", lot_selections={mid: [{"lot_id": lot1, "qty": 10}]})
     assert check_batch_materials_stock(bid, {mid: 60}) is True     # lot1 empty, other lot covers
     assert check_batch_materials_stock(bid, {mid: 500}) is False
+
+
+# --- guarded deductions: another request drains a lot between our check and our UPDATE ---------
+# SQLite can't run two writers at once, so the race is staged: the guard is unit-tested directly,
+# and each call site is tested with the guard forced to report "drained".
+
+def test_guarded_deduct_refuses_a_lot_that_no_longer_covers(make_material, make_lot, db):
+    lid = make_lot(make_material("Matcha"), 2000)
+    cur = db.cursor()
+    assert batches_mod._deduct_from_lot(db, cur, lid, 8000) is False   # was a blind -6000 before
+    assert _lot_qty(db, lid)[0] == 2000
+
+
+def test_guarded_deduct_takes_a_lot_filled_to_exactly_its_stock(make_material, make_lot, db):
+    # The picker fills a lot to its exact stock through a JS float, landing a hair above it.
+    lid = make_lot(make_material("Matcha"), 1234.5678)
+    cur = db.cursor()
+    assert batches_mod._deduct_from_lot(db, cur, lid, 1234.5678 + 0.002) is False   # past tolerance
+    assert batches_mod._deduct_from_lot(db, cur, lid, 1234.5678 + 1e-9) is True     # within it
+
+
+def _drain_on_deduct(monkeypatch, n):
+    """Make the n-th guarded deduct (1-based) find its lot drained by another request."""
+    real, calls = batches_mod._deduct_from_lot, {"n": 0}
+
+    def fake(db, cur, lot_id, qty):
+        calls["n"] += 1
+        return False if calls["n"] == n else real(db, cur, lot_id, qty)
+    monkeypatch.setattr(batches_mod, "_deduct_from_lot", fake)
+
+
+def test_create_batch_rolls_back_every_lot_when_a_later_lot_is_drained(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    matcha, sugar = make_material("Matcha"), make_material("Sugar")
+    m_lot, s_lot = make_lot(matcha, 1000), make_lot(sugar, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10},
+                          {"material_name": "Sugar", "quantity_needed": 20}])
+    _drain_on_deduct(monkeypatch, 2)            # first lot deducts, the second is gone
+
+    with pytest.raises(ValueError, match="another batch used it"):
+        add_to_batches("Latte", 10, batch_number="RACE1",
+                       lot_selections={matcha: [{"lot_id": m_lot, "qty": 100}],
+                                       sugar: [{"lot_id": s_lot, "qty": 200}]})
+
+    assert _lot_qty(db, m_lot)[0] == 1000 and _lot_qty(db, s_lot)[0] == 1000
+    cur = db.cursor()
+    db.execute(cur, "SELECT COUNT(*) FROM batches WHERE batch_number = %s", ("RACE1",))
+    assert cur.fetchone()[0] == 0
+
+
+def test_promotion_records_why_when_a_lot_is_drained_mid_promote(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    # Raising here would land in promote_planned_batches' catch-all, which logs and moves on:
+    # the batch would sit Planned with no reason shown and retry forever.
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 1, batch_number="RACE2", planned_completion_date=PAST,
+                         batch_type="finished", deduction_mode="deferred", lot_selections=None)
+    _drain_on_deduct(monkeypatch, 1)
+
+    promote_planned_batches()
+
+    status, reason = _batch_status(db, bid)
+    assert status == "Planned"
+    assert reason and "another batch used it" in reason
+    assert _lot_qty(db, lid)[0] == 100 and _bm_rows(db, bid) == []
+
+
+def test_quantity_edit_refused_when_a_lot_is_drained_mid_save(
+        monkeypatch, make_material, make_lot, make_recipe, db):
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 1000)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 10, batch_number="RACE3", lot_selections={mid: [{"lot_id": lid, "qty": 100}]})
+    _drain_on_deduct(monkeypatch, 1)
+
+    with pytest.raises(BatchReconcileError, match="another batch used it"):
+        update_batch(bid, quantity=20)
+
+    assert float(get_batch_by_id(bid)[2]) == 10
+    assert _bm_rows(db, bid) == [(mid, lid, 100.0)]
+    assert _lot_qty(db, lid)[0] == 900
