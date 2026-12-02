@@ -29,8 +29,15 @@ def _batch_remaining(cursor, db, batch_id, exclude_shipment_id=None):
     Pass exclude_shipment_id to ignore this shipment's own current allocation (used when
     re-validating an edit, so a line can keep/raise its quantity up to the true remaining).
     Returns None if the batch does not exist.
+
+    On Postgres this locks the batch row until the caller commits, so two shipments of the same
+    batch (e.g. a double-clicked submit) can't both pass the remaining check. Callers must visit
+    batches in ascending batch_id order, or two multi-batch shipments can deadlock.
     """
-    db.execute(cursor, "SELECT quantity FROM batches WHERE batch_id = %s", (batch_id,))
+    sql = "SELECT quantity FROM batches WHERE batch_id = %s"
+    if db.is_postgres:
+        sql += " FOR UPDATE"
+    db.execute(cursor, sql, (batch_id,))
     row = cursor.fetchone()
     if not row:
         return None
@@ -97,7 +104,8 @@ def create_shipment(lines, destination=None, notes=None, category=None, date_shi
     try:
         # Validation pass — no writes until every line checks out.
         normalized = {}
-        for batch_id, qty in lines.items():
+        # ascending batch_id: _batch_remaining locks each batch row (see its docstring)
+        for batch_id, qty in sorted(lines.items(), key=lambda kv: int(kv[0])):
             batch_id = int(batch_id)
             qty = float(qty)
             if qty <= 0:
@@ -499,7 +507,7 @@ def update_shipment(shipment_id, destination=_UNSET, notes=_UNSET, category=_UNS
                 raise ValueError("A shipment must keep at least one batch line — delete the shipment instead.")
 
             # Validate every new/changed line against remaining (excluding this shipment's own allocation).
-            for batch_id, qty in new_lines.items():
+            for batch_id, qty in sorted(new_lines.items()):  # ascending: see _batch_remaining
                 remaining = _batch_remaining(cursor, db, batch_id, exclude_shipment_id=shipment_id)
                 if remaining is None:
                     raise ValueError(f"Batch {batch_id} not found.")

@@ -1093,7 +1093,12 @@ def update_batch(batch_id, product_name=None, quantity=None, date_completed=None
                 # reality instead of against the already-corrupted column.
                 old_quantity = float(materials_basis_quantity)
             else:
-                db.execute(cursor, "SELECT quantity FROM batches WHERE batch_id = %s", (batch_id,))
+                sql = "SELECT quantity FROM batches WHERE batch_id = %s"
+                if db.is_postgres:
+                    # a concurrent edit of this batch (a double-clicked Save) waits here and then
+                    # scales from the quantity the first one wrote, instead of scaling twice
+                    sql += " FOR UPDATE"
+                db.execute(cursor, sql, (batch_id,))
                 _row = cursor.fetchone()
                 old_quantity = float(_row[0]) if _row and _row[0] is not None else None
 
