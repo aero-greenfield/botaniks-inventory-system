@@ -53,6 +53,7 @@ from services.lots import (
     # ADDED: excel-exports feature — full unfiltered lot list (incl. expired/exhausted) for the
     #        inventory workbook's Lots sheet.
     get_all_lots_joined,
+    get_all_lots_for_material,
     get_lot_by_id,
     receive_lot as inventory_receive_lot,
     update_lot,
@@ -1179,6 +1180,18 @@ def update_material_details(material_id):
     reorder_level = float(units.to_base(reorder_level, unit))
 
     before_row = get_material_by_id(material_id)
+    # Lot quantities are bare numbers in the base unit (grams for Weight, units for Count), so
+    # switching the type would silently reread 5000 g as 5000 bags. Only allowed before any lots.
+    if before_row and dimension != (before_row[7] or 'mass'):
+        lots = get_all_lots_for_material(material_id)
+        if lots is None or not lots.empty:
+            return render_template('error.html',
+                title="Can't Change Weight/Count",
+                message=("This material already has lots recorded, and their quantities would be "
+                         "misread if it switched between Weight and Count. Keep its current type, "
+                         "or create a new material for the other type."),
+                back_link=True, back_link_url=f"/edit-material/{material_id}", back_link_label="Go back"
+            ), 409
     result = update_raw_material(material_id, name=name, category=category, unit=unit,
                                  reorder_level=reorder_level,
                                  dimension=dimension,  # ADDED: units-conversion-layer feature
@@ -3129,7 +3142,8 @@ def shipments_list():
 @requires_auth
 def new_shipment_page():
     df, _ = get_batches(page=None)
-    batches = df.to_dict('records') if not df.empty else []
+    # components are consumed in production, never shipped
+    batches = [b for b in df.to_dict('records') if b['batch_type'] != 'mix'] if not df.empty else []
     return render_template('create_shipment.html', batches=batches, today=business_today(),
                            contacts=get_contacts())
 
@@ -3271,7 +3285,7 @@ def edit_shipment(shipment_id):
         if bid in candidates:
             # picker remaining already subtracts this shipment's allocation → add it back for the cap
             candidates[bid]['max_qty'] = (candidates[bid]['current_qty'] or 0) + (b['remaining'] or 0)
-        elif (b['remaining'] or 0) > 0:
+        elif (b['remaining'] or 0) > 0 and b['batch_type'] != 'mix':  # components are never shipped
             # Only offer batches that still have unshipped quantity. Fully-shipped batches
             # (remaining 0/None) that aren't already on this shipment are not addable.
             candidates[bid] = {

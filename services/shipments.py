@@ -23,6 +23,14 @@ def _generate_shipment_number(cursor, db, date_shipped) -> str:
     return f"{prefix}{count+1}"
 
 
+def _reject_component(batch_id, batch_type):
+    """Components (mix batches) are consumed in production, never shipped: shipping one would mark
+    it Shipped while its output lot kept the full quantity, counting the same stock twice."""
+    if batch_type == 'mix':
+        raise ValueError(f"Batch {batch_id} is a component batch. Components are used in production "
+                         f"and can't be shipped.")
+
+
 def _batch_remaining(cursor, db, batch_id, exclude_shipment_id=None):
     """
     Remaining unshipped quantity of a batch = produced quantity - SUM of its allocations.
@@ -113,10 +121,11 @@ def create_shipment(lines, destination=None, notes=None, category=None, date_shi
             
            
             #check each batch status
-            db.execute(cursor, "SELECT status FROM batches WHERE batch_id = %s", (batch_id,))
+            db.execute(cursor, "SELECT status, batch_type FROM batches WHERE batch_id = %s", (batch_id,))
             row = cursor.fetchone()
             if not row:
                 raise ValueError(f"Batch {batch_id} not found.")
+            _reject_component(batch_id, row[1])
             if row[0] not in ('Ready', 'Partially Shipped'):
                 raise ValueError(f"Batch {batch_id} has status '{row[0]}' — only produced batches with "
                                  f"remaining quantity can be shipped.")
@@ -511,6 +520,8 @@ def update_shipment(shipment_id, destination=_UNSET, notes=_UNSET, category=_UNS
                 remaining = _batch_remaining(cursor, db, batch_id, exclude_shipment_id=shipment_id)
                 if remaining is None:
                     raise ValueError(f"Batch {batch_id} not found.")
+                db.execute(cursor, "SELECT batch_type FROM batches WHERE batch_id = %s", (batch_id,))
+                _reject_component(batch_id, cursor.fetchone()[0])
                 # float() the remaining — see the same Decimal+float TypeError note in create_shipment.
                 remaining = float(remaining)
                 if qty > remaining + _EPS:
