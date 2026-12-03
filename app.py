@@ -711,7 +711,7 @@ def receive_lot():
         received_date = request.form.get('received_date', '').strip()
         expiry_date       = request.form.get('expiry_date', '').strip() or None
         location          = request.form.get('location', '').strip() or None
-        supplier          = request.form.get('supplier', '').strip() or None
+        supplier          = request.form.get('supplier', '').strip()
         cost_per_unit_str = request.form.get('cost_per_unit', '').strip()
 
 
@@ -728,6 +728,11 @@ def receive_lot():
         if not received_date:
             return render_template('error.html', title="Invalid Input", message="Received date cannot be blank.",
                 back_link=True, back_link_url="/receive-lot", back_link_label="Go back"), 400
+        
+        if not supplier:
+            return render_template('error.html', title="Invalid Input", message="Supplier cannot be blank.",
+                back_link=True, back_link_url="/receive-lot", back_link_label="Go back"), 400
+
 
         #get material_id, if no material_id redirect user to add_material route. 
         material_id = get_material_id(name)

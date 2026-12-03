@@ -220,6 +220,7 @@ def _lot_form(**over):
         "lot_number": "L-100",
         "quantity": "50",
         "received_date": "2024-01-01",
+        "supplier": "Acme Tea",
         "cost_per_unit": "2",
     }
     form.update(over)
@@ -250,6 +251,12 @@ def test_receive_lot_non_positive_quantity_400(client, auth, make_material):
 def test_receive_lot_blank_lot_number_400(client, auth, make_material):
     make_material("Matcha")
     resp = client.post("/receive-lot", data=_lot_form(lot_number=""), headers=auth)
+    assert resp.status_code == 400
+
+
+def test_receive_lot_blank_supplier_400(client, auth, make_material):
+    make_material("Matcha")
+    resp = client.post("/receive-lot", data=_lot_form(supplier="   "), headers=auth)
     assert resp.status_code == 400
 
 
