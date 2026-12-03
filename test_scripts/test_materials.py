@@ -162,13 +162,31 @@ def test_low_stock_lists_materials_below_reorder(make_material, make_lot):
     assert "OkMat" not in listed
 
 
-def test_delete_material_cascades_and_reports_batches(make_material, make_lot):
+def test_delete_unused_material_cascades(make_material, make_lot):
     mid = make_material("Doomed")
     make_lot(mid, 10)
     result = delete_raw_material(mid)
     assert result["deleted"] is True
-    assert result["affected_batches"] == []
     assert get_material_by_id(mid) is None
+
+
+def test_delete_material_used_in_batch_is_blocked(make_material, make_lot, make_recipe, db):
+    from services.batches import add_to_batches
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 1, batch_number="B1",
+                         lot_selections={mid: [{"lot_id": lid, "qty": 10}]})
+
+    with pytest.raises(ValueError, match="used in 1 batch"):
+        delete_raw_material(mid)
+
+    assert get_material_by_id(mid) is not None
+    cur = db.cursor()
+    db.execute(cur, "SELECT 1 FROM raw_material_lots WHERE lot_id = %s", (lid,))
+    assert cur.fetchone()
+    db.execute(cur, "SELECT 1 FROM batch_materials WHERE batch_id = %s AND lot_id = %s", (bid, lid))
+    assert cur.fetchone()
 
 
 def test_delete_missing_material_returns_none():

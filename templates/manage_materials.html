@@ -74,7 +74,7 @@
                 <td style="white-space:nowrap;">
                     <a href="/edit-material/{{ row.material_id | int }}" class="btn btn-secondary" style="padding:5px 12px;font-size:12px;">Edit</a>
                     <form method="POST" action="/edit-material/{{ row.material_id | int }}/delete"
-                          onsubmit="return confirm('Delete material {{ row.name }}? This also removes it from any recipes and batch records.')"
+                          onsubmit="return confirm('Delete material {{ row.name }}? This also removes its lots and recipe lines.')"
                           style="display:inline;" autocomplete="off">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="btn btn-secondary" style="padding:5px 12px;font-size:12px;color:#dc2626;border-color:#dc2626;">Delete</button>

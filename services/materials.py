@@ -298,15 +298,14 @@ def delete_raw_material(material_id):
         """, (material_id,))
         affected_batches = [row[0] for row in cursor.fetchall()]
 
-        # Delete in FK-dependency order: batch_materials references both
-        # raw_material_lots (lot_id) and raw_materials (material_id), so it must
-        # go first. recipe_materials and raw_material_lots reference raw_materials,
-        # so they come before raw_materials itself.
-        db.execute(cursor, """
-        DELETE FROM batch_materials
-        WHERE material_id = %s
-        """, (material_id,))
+        # Batch -> lot links are the organic audit trail; never destroy them.
+        # shortcut: hard block until archive-material exists; replace with archive then.
+        if affected_batches:
+            raise ValueError(f"Can't delete: this material was used in {len(affected_batches)} batch(es). "
+                             f"Deleting it would erase their lot history.")
 
+        # recipe_materials and raw_material_lots reference raw_materials,
+        # so they go before raw_materials itself.
         db.execute(cursor, """
         DELETE FROM recipe_materials
         WHERE material_id = %s
@@ -323,11 +322,17 @@ def delete_raw_material(material_id):
         """, (material_id,))
 
         if cursor.rowcount == 0:
-            raise ValueError(f"Material ID {material_id} not found — nothing deleted")
+            logging.error(f"Material ID {material_id} not found — nothing deleted")
+            db.rollback()
+            return None
 
         db.commit()
         logging.info(f"Deleted material with ID {material_id} from raw materials")
-        return {"deleted": True, "affected_batches": affected_batches}
+        return {"deleted": True}
+
+    except ValueError:
+        db.rollback()
+        raise
 
     except Exception as e:
         logging.error(f"Error: {e}")
