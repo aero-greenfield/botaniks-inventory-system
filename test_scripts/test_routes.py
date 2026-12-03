@@ -878,7 +878,7 @@ def test_delete_route_refuses_material_used_in_batch(client, auth, make_material
     add_to_batches("Latte", 1, batch_number="B1", lot_selections={mid: [{"lot_id": lid, "qty": 10}]})
 
     resp = client.post(f"/edit-material/{mid}/delete", headers=auth, follow_redirects=True)
-    assert b"used in 1 batch" in resp.data
+    assert b"erase their lot history" in resp.data  # only the new block message says this
     assert get_raw_material("Matcha") is not None
 
 
