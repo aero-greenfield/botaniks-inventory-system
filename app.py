@@ -1225,23 +1225,21 @@ def update_material_details(material_id):
 def delete_material(material_id):
     
     material = get_material_by_id(material_id)
-    result = delete_raw_material(material_id)
+    try:
+        result = delete_raw_material(material_id)
+    except ValueError as e:
+        # Only raised for the "used in batches" block; the message is written for users.
+        flash(str(e), 'error')
+        return redirect(url_for('manage_materials'))
     if not result:
         return render_template('error.html',
             title="Delete Failed",
             message="Could not delete material. Please try again.",
         ), 500
     logging.info(f"Material deleted: material_id={material_id}")
-    # Deleting a material also deletes its lots, recipe lines and batch_materials rows.
-    log_action('material_deleted', f"name={material[1] if material else None}, "
-                                   f"affected_batches={result.get('affected_batches')}",
+    # Deleting a material also deletes its lots and recipe lines (blocked above if any batch used it).
+    log_action('material_deleted', f"name={material[1] if material else None}",
                entity=('material', material_id))
-    if result.get("affected_batches"):
-        count = len(result["affected_batches"])
-        warning = f"Material deleted. Note: it was used in {count} batch(es) — those records no longer show this ingredient."
-        # CHANGED: was url_for(..., warning=...) — moved to flash()
-        flash(warning, 'warning')
-        return redirect(url_for('manage_materials'))
     return redirect(url_for('manage_materials'))
 
 

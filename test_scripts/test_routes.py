@@ -871,6 +871,17 @@ def test_delete_route_refuses_used_component_and_names_its_users(client, auth, d
     assert get_batch_by_id(bid) is not None
 
 
+def test_delete_route_refuses_material_used_in_batch(client, auth, make_material, make_lot, make_recipe):
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    add_to_batches("Latte", 1, batch_number="B1", lot_selections={mid: [{"lot_id": lid, "qty": 10}]})
+
+    resp = client.post(f"/edit-material/{mid}/delete", headers=auth, follow_redirects=True)
+    assert b"erase their lot history" in resp.data  # only the new block message says this
+    assert get_raw_material("Matcha") is not None
+
+
 # --- Weight/Count switch: lot quantities are bare base-unit numbers, so it would misread them ---
 def _dimension(db, material_id):
     cur = db.cursor()
