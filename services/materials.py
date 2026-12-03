@@ -292,10 +292,20 @@ def delete_raw_material(material_id):
     cursor = db.cursor()
 
     try:
+        # Three ways a batch depends on this material: it consumed a lot (batch_materials),
+        # it produced a lot as a mix (batches.mix_lot_id), or it is Planned and will
+        # rebuild its ingredients from the recipe at promotion (recipes match on product_name).
         db.execute(cursor, """
-        SELECT DISTINCT batch_id FROM batch_materials
-        WHERE material_id = %s
-        """, (material_id,))
+        SELECT batch_id FROM batch_materials WHERE material_id = %s
+        UNION
+        SELECT batch_id FROM batches
+        WHERE mix_lot_id IN (SELECT lot_id FROM raw_material_lots WHERE material_id = %s)
+        UNION
+        SELECT b.batch_id FROM batches b
+        JOIN recipes r ON LOWER(r.product_name) = LOWER(b.product_name)
+        JOIN recipe_materials rm ON rm.recipe_id = r.recipe_id
+        WHERE b.status = 'Planned' AND rm.material_id = %s
+        """, (material_id, material_id, material_id))
         affected_batches = [row[0] for row in cursor.fetchall()]
 
         # Batch -> lot links are the organic audit trail; never destroy them.

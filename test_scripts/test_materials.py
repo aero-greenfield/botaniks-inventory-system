@@ -189,5 +189,42 @@ def test_delete_material_used_in_batch_is_blocked(make_material, make_lot, make_
     assert cur.fetchone()
 
 
+def test_delete_unconsumed_mix_material_is_blocked(make_material, make_lot, make_recipe, db):
+    from services.batches import add_to_batches
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Component", [{"material_name": "Matcha", "quantity_needed": 10}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    bid = add_to_batches("Component", 2, batch_number="C1", batch_type="mix",
+                         lot_selections={mid: [{"lot_id": lid, "qty": 20}]})
+    mix_mid = get_raw_material("Component")[0]
+
+    with pytest.raises(ValueError, match="used in 1 batch"):
+        delete_raw_material(mix_mid)
+
+    cur = db.cursor()
+    db.execute(cur, """SELECT l.lot_id FROM batches b JOIN raw_material_lots l
+                       ON l.lot_id = b.mix_lot_id WHERE b.batch_id = %s""", (bid,))
+    assert cur.fetchone()
+    assert get_material_by_id(mix_mid) is not None
+
+
+def test_delete_material_in_deferred_planned_batch_is_blocked(make_material, make_lot, make_recipe, db):
+    from services.batches import add_to_batches, get_batch_materials
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    make_recipe("Latte", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Latte", 2, batch_number="PS1", planned_completion_date="2999-01-01",
+                         batch_type="finished", deduction_mode="deferred",
+                         lot_selections={mid: [{"lot_id": lid, "qty": 20}]})
+    assert get_batch_materials(bid) == []  # only the recipe ties this batch to the material
+
+    with pytest.raises(ValueError, match="used in 1 batch"):
+        delete_raw_material(mid)
+
+    cur = db.cursor()
+    db.execute(cur, "SELECT 1 FROM recipe_materials WHERE material_id = %s", (mid,))
+    assert cur.fetchone()
+
 def test_delete_missing_material_returns_none():
     assert delete_raw_material(999999) is None
