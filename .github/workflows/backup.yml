@@ -81,7 +81,6 @@ jobs:
       # ----------------------------------------
       - name: Install PostgreSQL client
         run: |
-          sudo apt-get remove -y postgresql-client postgresql-client-16 postgresql-client-common
           sudo apt-get install -y curl ca-certificates
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
