@@ -26,15 +26,31 @@ function renderBatchMaterials(data) {
             '<th class="center">' + (data.planned ? 'Quantity Reserved' : 'Quantity Used') + '</th><th class="center">Unit</th><th>Cost/Unit</th>' +
             '</tr></thead><tbody>';
 
+    return html + renderRows(materials, 0) + '</tbody></table>';
+}
+
+// CHANGED: nested-mix-materials feature — a row whose lot came out of a mix batch carries
+// m.components (that mix batch's own materials, same shape). They render as indented ↳ rows
+// directly beneath it, recursing for mix-inside-mix. Quantities on those rows are what the WHOLE
+// mix batch used, not this batch's share of it, hence the caption on the mix row.
+function renderRows(materials, depth) {
+    var html = '';
     materials.forEach(function (m) {
         var cpu = (m.cost_per_unit != null && m.cost_per_unit > 0) ? '$' + parseFloat(m.cost_per_unit).toFixed(2) : '—';
         // A reserved lot can expire or be used up before the planned date. Flag it here rather than
         // letting the batch silently fail to promote.
         var stale = (m.lot_status && m.lot_status !== 'active')
             ? ' <span class="badge badge-out">unavailable</span>' : '';
-        html += '<tr><td>' + m.material_name + '</td><td>' + m.lot_number + stale + '</td><td class="num center">' +
+        var subs = m.components || [];
+        var name = depth
+            ? '<span style="display:inline-block;margin-left:calc(var(--sp-4) * ' + depth + ');color:var(--text-muted)">↳ ' + m.material_name + '</span>'
+            : m.material_name;
+        if (subs.length) {
+            name += '<div style="font-size:12px;color:var(--text-muted);margin-left:calc(var(--sp-4) * ' + depth + ')">ingredients of the whole mix batch below</div>';
+        }
+        html += '<tr><td>' + name + '</td><td>' + m.lot_number + stale + '</td><td class="num center">' +
                 m.quantity_used + '</td><td class="center">' + m.unit + '</td><td class="num">' + cpu + '</td></tr>';
+        html += renderRows(subs, depth + 1);
     });
-
-    return html + '</tbody></table>';
+    return html;
 }

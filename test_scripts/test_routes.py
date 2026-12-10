@@ -918,3 +918,34 @@ def test_new_shipment_page_does_not_offer_components(client, auth, make_material
 
     resp = client.get("/shipments/new", headers=auth)
     assert b"TINX" in resp.data and b"COMPX" not in resp.data
+
+
+def test_batch_materials_nests_mix_ingredients(client, auth, make_material, make_lot, make_recipe, db):
+    # nested-mix-materials feature: a lot that came out of a mix batch lists that mix batch's own
+    # materials under 'components', recursively (Tea <- Blend <- Component <- Matcha).
+    # Ordinary lots get an empty list.
+    mid = make_material("Matcha")
+    lid = make_lot(mid, 100)
+    tid = make_material("Tin", unit="units")
+    tlid = make_lot(tid, 50)
+    make_recipe("Component", [{"material_name": "Matcha", "quantity_needed": 10}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Component", 2, batch_number="C1", batch_type="mix",
+                   lot_selections={mid: [{"lot_id": lid, "qty": 20}]})
+    make_recipe("Blend", [{"material_name": "Component", "quantity_needed": 1}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Blend", 1, batch_number="B1", batch_type="mix",
+                   lot_selections={get_material_id("Component"): [{"lot_id": _mix_output_lot(db, "Component"), "qty": 1}]})
+    make_recipe("Tea", [{"material_name": "Blend", "quantity_needed": 1},
+                        {"material_name": "Tin", "quantity_needed": 1}])
+    fid = add_to_batches("Tea", 1, batch_number="F1",
+                         lot_selections={get_material_id("Blend"): [{"lot_id": _mix_output_lot(db, "Blend"), "qty": 1}],
+                                         tid: [{"lot_id": tlid, "qty": 1}]})
+
+    by_name = {m["material_name"]: m for m in client.get(f"/batches/{fid}/materials", headers=auth).get_json()["materials"]}
+    assert by_name["Tin"]["components"] == []
+    (component,) = by_name["Blend"]["components"]
+    assert component["lot_number"] == "MIX-BATCH-C1"
+    (matcha,) = component["components"]
+    assert matcha["material_name"] == "Matcha" and matcha["quantity_used"] == "20"
+    assert matcha["components"] == []

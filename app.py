@@ -82,6 +82,7 @@ from services.batches import (
     # ADDED: planned-deduction-mode feature — a deferred Planned batch has no batch_materials rows;
     #        its lot picks live in the planned_lot_selections JSON column and are read/written here.
     get_planned_lot_selections, update_planned_lot_selections, clear_planned_lot_selections,
+    get_mix_batch_ids_for_lots,
 )
 from services.shipments import (
     create_shipment, get_all_shipments, get_shipment_by_id,
@@ -1413,15 +1414,28 @@ def batch_materials(batch_id):
     #          (grams for mass), so the expand panel was showing raw gram values. Convert it
     #          back to the material's display unit via disp() (identity for count units) so it
     #          shows e.g. "1" kg instead of "1000".
-    materials = [
-        {'material_name': r[0], 'quantity_used': disp(r[1], r[2]), 'unit': r[2], 'batch_material_lot_id': r[3], 'lot_number': r[4], 'material_id': r[5], 'cost_per_unit': r[6],
-         # ADDED: edit-path safety fix — full-precision display-unit value for the edit form's
-         # inputs and maths (quantity_used is a rounded display string).
-         'quantity_used_exact': float(units.from_base(r[1], r[2])) if r[1] is not None else 0.0,
-         # planned rows carry an 8th element flagging a lot that has since expired/been used up
-         'lot_status': (r[7] if len(r) > 7 else 'active')}
-        for r in rows
-    ]
+    # CHANGED: nested-mix-materials feature — each row also carries 'components': when its lot is
+    #          a mix batch's output lot, the materials that mix batch used (same shape, recursive,
+    #          so mix-inside-mix shows too). Empty list for ordinary lots.
+    def to_dicts(rows, seen):
+        mix_ids = get_mix_batch_ids_for_lots([r[3] for r in rows])
+        out = []
+        for r in rows:
+            mix_id = mix_ids.get(r[3])
+            out.append({
+                'material_name': r[0], 'quantity_used': disp(r[1], r[2]), 'unit': r[2], 'batch_material_lot_id': r[3], 'lot_number': r[4], 'material_id': r[5], 'cost_per_unit': r[6],
+                # ADDED: edit-path safety fix — full-precision display-unit value for the edit form's
+                # inputs and maths (quantity_used is a rounded display string).
+                'quantity_used_exact': float(units.from_base(r[1], r[2])) if r[1] is not None else 0.0,
+                # planned rows carry an 8th element flagging a lot that has since expired/been used up
+                'lot_status': (r[7] if len(r) > 7 else 'active'),
+                # `seen` stops a data loop from recursing forever; its size caps nesting at 5 levels.
+                'components': (to_dicts(get_batch_materials(mix_id), seen | {mix_id})
+                               if mix_id and mix_id not in seen and len(seen) <= 5 else []),
+            })
+        return out
+
+    materials = to_dicts(rows, {batch_id})
 
     # Distinguish "deferred, no picks → FIFO at promotion" from "nothing here at all".
     fifo = False
