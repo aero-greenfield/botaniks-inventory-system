@@ -23,7 +23,7 @@ function renderBatchMaterials(data) {
     html += '<table class="materials-inner-table"><thead><tr>' +
             '<th>Material</th><th>Lot #</th>' +
             // cost-of-material feature — Cost/Unit column in the materials expansion panel.
-            '<th class="center">' + (data.planned ? 'Quantity Reserved' : 'Quantity Used') + '</th><th class="center">Unit</th><th>Cost/Unit</th>' +
+            '<th class="center">' + (data.planned ? 'Quantity Reserved' : 'Quantity Used') + '</th><th class="center">Unit</th><th class="center">Cost/Unit</th>' +
             '</tr></thead><tbody>';
 
     return html + renderRows(materials, 0) + '</tbody></table>';
@@ -51,7 +51,7 @@ function renderRows(materials, depth) {
             name += '<div style="font-size:12px;color:var(--text-muted);margin-left:calc(var(--sp-4) * ' + depth + ')">ingredients of the whole mix batch below</div>';
         }
         html += '<tr><td>' + name + '</td><td>' + m.lot_number + stale + '</td><td class="num center">' +
-                m.quantity_used + '</td><td class="center">' + m.unit + '</td><td class="num">' + cpu + '</td></tr>';
+                m.quantity_used + '</td><td class="center">' + m.unit + '</td><td class="num center">' + cpu + '</td></tr>';
         html += renderRows(subs, depth + 1);
     });
     return html;
