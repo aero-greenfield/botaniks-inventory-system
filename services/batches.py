@@ -25,7 +25,7 @@ from services.shipments import _recompute_batch_status
 #        display unit/dimension from the recipe's product_unit and store the produced lot
 #        quantity in the canonical base unit (grams for mass) so finished-batch deduction lines up.
 from services import units
-from services import order_by, search_where
+from services import order_by, search_where, organic_subquery
 
 # ADDED: promote_planned_batches calls log_action directly to record promotions.
 #        log_action moved to services.audit, so we import it here.
@@ -139,22 +139,6 @@ def _resolve_housemade_material(db, cursor, product_name):
     raise ValueError(
         f"A purchased material is already named '{product_name}', so this component's output "
         f"can't be stored under that name. Rename the purchased material (or the recipe) first.")
-
-
-# organic-traceability — the ONE definition of "this batch is organic", used by every batch list,
-# the shipment detail and the mix-lot freeze. Reads the lots' frozen is_organic (set at lot creation)
-# so labels never drift when a material is toggled later. A row with no lot falls back to the
-# material flag. Organic = used >=1 edible lot and every edible lot is organic; non-edible ignored.
-# batch_id_col is always a code constant (column name or '%s'), never user input.
-def organic_subquery(batch_id_col):
-    return f"""(SELECT CASE
-                 WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
-                  AND COUNT(CASE WHEN rm.is_edible AND NOT COALESCE(rml.is_organic, rm.is_organic, FALSE) THEN 1 END) = 0
-               THEN 1 ELSE 0 END
-            FROM batch_materials bm
-            JOIN raw_materials rm ON bm.material_id = rm.material_id
-            LEFT JOIN raw_material_lots rml ON bm.lot_id = rml.lot_id
-            WHERE bm.batch_id = {batch_id_col})"""
 
 
 def _create_housemade_lot(db, cursor, product_name, quantity, batch_number, received_date, batch_id):

@@ -962,3 +962,25 @@ def test_batch_materials_nests_mix_ingredients(client, auth, make_material, make
     (matcha,) = component["components"]
     assert matcha["material_name"] == "Matcha" and matcha["quantity_used"] == "20"
     assert matcha["components"] == []
+
+
+# --- organic-traceability: shipment detail + manifest -------------------------------------
+def test_shipment_detail_and_manifest_carry_organic(client, auth, make_material, make_lot, make_recipe, db):
+    from services.shipments import create_shipment, get_shipment_by_id, get_shipment_materials
+    mid = make_material("Matcha", is_organic=True)
+    lid = make_lot(mid, 100)
+    make_recipe("Tea", [{"material_name": "Matcha", "quantity_needed": 10}])
+    org = add_to_batches("Tea", 1, batch_number="T1", lot_selections={mid: [{"lot_id": lid, "qty": 10}]})
+    plain_mid = make_material("Sugar")
+    plain_lid = make_lot(plain_mid, 100)
+    make_recipe("Sweet", [{"material_name": "Sugar", "quantity_needed": 10}])
+    plain = add_to_batches("Sweet", 1, batch_number="S1", lot_selections={plain_mid: [{"lot_id": plain_lid, "qty": 10}]})
+    sid = create_shipment({org: 1, plain: 1})
+
+    flags = {b["batch_id"]: b["is_organic"] for b in get_shipment_by_id(sid)["batches"]}
+    assert flags == {org: True, plain: False}
+    lots = get_shipment_materials(sid).set_index("lot_number")["lot_is_organic"].to_dict()
+    assert lots == {f"LOT-{mid}-1": True, f"LOT-{plain_mid}-2": False}
+
+    html = client.get(f"/shipments/{sid}", headers=auth).get_data(as_text=True)
+    assert html.count('badge-organic">Organic') == 1
