@@ -141,6 +141,22 @@ def _resolve_housemade_material(db, cursor, product_name):
         f"can't be stored under that name. Rename the purchased material (or the recipe) first.")
 
 
+# organic-traceability — the ONE definition of "this batch is organic", used by every batch list,
+# the shipment detail and the mix-lot freeze. Reads the lots' frozen is_organic (set at lot creation)
+# so labels never drift when a material is toggled later. A row with no lot falls back to the
+# material flag. Organic = used >=1 edible lot and every edible lot is organic; non-edible ignored.
+# batch_id_col is always a code constant (column name or '%s'), never user input.
+def organic_subquery(batch_id_col):
+    return f"""(SELECT CASE
+                 WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
+                  AND COUNT(CASE WHEN rm.is_edible AND NOT COALESCE(rml.is_organic, rm.is_organic, FALSE) THEN 1 END) = 0
+               THEN 1 ELSE 0 END
+            FROM batch_materials bm
+            JOIN raw_materials rm ON bm.material_id = rm.material_id
+            LEFT JOIN raw_material_lots rml ON bm.lot_id = rml.lot_id
+            WHERE bm.batch_id = {batch_id_col})"""
+
+
 def _create_housemade_lot(db, cursor, product_name, quantity, batch_number, received_date, batch_id):
     """Create (or reuse) the house-made raw_material for a mix/Component product and insert a
     lot for the produced quantity. Shared by add_to_batches (immediate mix) and
@@ -152,9 +168,9 @@ def _create_housemade_lot(db, cursor, product_name, quantity, batch_number, rece
 
     The house-made material's is_organic is computed from the mix batch's own inputs (this
     batch_id's batch_materials), using the SAME derivation get_batches() applies to display a
-    batch's organic flag. Storing it here is what lets organic-ness propagate one level up: a
-    finished batch consuming this material reads rm.is_organic on it. Reusing an existing
-    house-made material overwrites the flag with the latest batch's value.
+    batch's organic flag. The value is frozen onto THIS run's lot
+    (raw_material_lots.is_organic), which is what a finished batch consuming it reads. The
+    material's own flag is also set to the latest run's value, but only as a picker hint.
     """
     product_unit, product_dimension = get_recipe_unit_and_dimension(product_name)
     product_unit = product_unit or 'units'
@@ -168,18 +184,8 @@ def _create_housemade_lot(db, cursor, product_name, quantity, batch_number, rece
     # to the UI. Counts are stored as-is.
     lot_quantity = float(units.to_base(quantity, product_unit)) if dimension == 'mass' else quantity
 
-    # Derive the mix's organic status from the inputs it just consumed — byte-identical to the
-    # batch organic expression in get_batches() (batches.py ~line 331) so the house-made material
-    # agrees with the mix batch's own displayed organic flag.
-    db.execute(cursor, """
-        SELECT CASE
-                 WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
-                  AND COUNT(CASE WHEN rm.is_edible AND NOT rm.is_organic THEN 1 END) = 0
-               THEN 1 ELSE 0 END
-        FROM batch_materials bm
-        JOIN raw_materials rm ON bm.material_id = rm.material_id
-        WHERE bm.batch_id = %s
-    """, (batch_id,))
+    # Derive the mix's organic status from the lots it just consumed — same rule as every batch label.
+    db.execute(cursor, "SELECT " + organic_subquery('%s'), (batch_id,))
     is_organic = bool(cursor.fetchone()[0])
 
     # CHANGED: edit-path safety fix — was get_raw_material(product_name), a bare name lookup. Renaming
@@ -222,9 +228,9 @@ def _create_housemade_lot(db, cursor, product_name, quantity, batch_number, rece
 
     lot_number = f"MIX-BATCH-{batch_number}"
     db.execute(cursor, """
-        INSERT INTO raw_material_lots (lot_number, material_id, quantity, received_date, status, cost_per_unit)
-        VALUES (%s, %s, %s, %s, %s, %s)
-    """, (lot_number, mix_material_id, lot_quantity, received_date, 'active', cost_per_unit))
+        INSERT INTO raw_material_lots (lot_number, material_id, quantity, received_date, status, cost_per_unit, is_organic)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+    """, (lot_number, mix_material_id, lot_quantity, received_date, 'active', cost_per_unit, is_organic))
     if cursor.rowcount == 0:
         raise ValueError(f"Failed to create lot for mixed batch {batch_number}")
     return db.get_last_insert_id(cursor)
@@ -624,13 +630,7 @@ def get_batches(page=None, per_page=50, sort='desc', sort_by='date', q=None):
     #        had no cost_per_unit set at deduction time.
     base_query = f"""
     SELECT batch_id, batch_number, product_name, batch_type, quantity, date_completed, notes, expiration_date,
-           (SELECT CASE
-                     WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
-                      AND COUNT(CASE WHEN rm.is_edible AND NOT rm.is_organic THEN 1 END) = 0
-                   THEN 1 ELSE 0 END
-            FROM batch_materials bm
-            JOIN raw_materials rm ON bm.material_id = rm.material_id
-            WHERE bm.batch_id = batches.batch_id) AS is_organic,
+           {organic_subquery('batches.batch_id')} AS is_organic,
            (SELECT COALESCE(SUM(bm2.quantity_used * COALESCE(bm2.cost_per_unit, 0)), 0) -- cost-of-material feature
             FROM batch_materials bm2
             WHERE bm2.batch_id = batches.batch_id) AS batch_cost,
@@ -715,13 +715,7 @@ def get_batches_shipped(page=None, per_page=50, sort='desc'):
     base_query = f"""
     SELECT b.batch_id, b.batch_number, b.product_name, sb.quantity, b.quantity,
            b.date_completed, s.date_shipped, b.notes, b.expiration_date,
-           (SELECT CASE
-                     WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
-                      AND COUNT(CASE WHEN rm.is_edible AND NOT rm.is_organic THEN 1 END) = 0
-                   THEN 1 ELSE 0 END
-            FROM batch_materials bm
-            JOIN raw_materials rm ON bm.material_id = rm.material_id
-            WHERE bm.batch_id = b.batch_id) AS is_organic,
+           {organic_subquery('b.batch_id')} AS is_organic,
            s.shipment_id,
            s.shipment_number
     FROM shipment_batches sb
@@ -956,13 +950,7 @@ def get_all_batches_with_id(page=None, per_page=50, sort_by=None, sort_dir='desc
     base_query = f"""
     SELECT batch_id, batch_number, product_name, quantity, date_completed, status, notes, date_shipped, expiration_date, planned_completion_date, batch_type,
            promotion_failure_reason, deduction_mode,
-           (SELECT CASE
-                     WHEN COUNT(CASE WHEN rm.is_edible THEN 1 END) > 0
-                      AND COUNT(CASE WHEN rm.is_edible AND NOT rm.is_organic THEN 1 END) = 0
-                   THEN 1 ELSE 0 END
-            FROM batch_materials bm
-            JOIN raw_materials rm ON bm.material_id = rm.material_id
-            WHERE bm.batch_id = batches.batch_id) AS is_organic,
+           {organic_subquery('batches.batch_id')} AS is_organic,
            -- product unit-of-measurement from the matching recipe (NULL when no recipe matches)
            (SELECT product_unit FROM recipes
             WHERE LOWER(recipes.product_name) = LOWER(batches.product_name) LIMIT 1) AS product_unit

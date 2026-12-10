@@ -81,6 +81,18 @@
                 <input type="number" step="any" name="cost_per_unit" value="{{ lot[0].cost_per_unit or '' }}" min="0">
             </div>
         </div>
+        {# organic-traceability: frozen at receipt from the material's flag; editable here only to fix a mistake. #}
+        <div class="form-row">
+            <div class="form-group" style="flex-direction:row;align-items:center;gap:8px;">
+                {% if lot[0].is_housemade %}
+                <input type="checkbox" id="is-organic" {% if lot[0].is_organic %}checked{% endif %} disabled style="width:auto;">
+                <label for="is-organic" style="margin:0;">Organic <span style="color:var(--text-muted);font-weight:400;">(set by the mix batch that made this lot)</span></label>
+                {% else %}
+                <input type="checkbox" name="is_organic" value="1" id="is-organic" {% if lot[0].is_organic %}checked{% endif %} style="width:auto;">
+                <label for="is-organic" style="margin:0;">Organic <span style="color:var(--text-muted);font-weight:400;">(this lot only)</span></label>
+                {% endif %}
+            </div>
+        </div>
         <button type="submit" class="btn btn-primary">Save Changes</button>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     </form>

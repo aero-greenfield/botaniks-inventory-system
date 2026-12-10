@@ -733,6 +733,19 @@ def test_edit_lot_untouched_quantity_does_not_overwrite_deduction(client, auth, 
     assert _audit_details(db, "lot_quantity_adjusted") == []
 
 
+def test_edit_lot_organic_correction_is_saved_and_audited(client, auth, make_material, make_lot, db):
+    # organic-traceability: a mis-entered lot can be fixed on the lot itself (material untouched).
+    mid = make_material("Matcha", unit="kg")
+    lid = make_lot(mid, 100000, lot_number="L1")
+    resp = client.post(f"/edit-lot/{lid}/update", data=_edit_lot_form(is_organic="1"), headers=auth)
+    assert resp.status_code == 302
+    cur = db.cursor()
+    db.execute(cur, "SELECT is_organic FROM raw_material_lots WHERE lot_id = %s", (lid,))
+    assert bool(cur.fetchone()[0]) is True
+    db.execute(cur, "SELECT changes FROM audit_log WHERE action = 'lot_updated'")
+    assert "is_organic" in (cur.fetchone()[0] or "")
+
+
 def test_edit_lot_zero_marks_inactive_and_logs_reason(client, auth, make_material, make_lot, db):
     mid = make_material("Matcha", unit="kg")
     lid = make_lot(mid, 100000, lot_number="L1")

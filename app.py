@@ -2982,6 +2982,12 @@ def update_lot_route(lot_id):
         cost_per_unit = float(cost_per_unit_str) if cost_per_unit_str else None
 
         
+        # organic-traceability: unchecked boxes are absent from the POST. Only send the flag when it
+        # changed, and never for a mix lot (its status comes from the batch that produced it).
+        is_organic = request.form.get('is_organic') == '1'
+        if lot_df['is_housemade'].iloc[0] or is_organic == bool(lot_df['is_organic'].iloc[0]):
+            is_organic = None
+
         if lot_df['is_housemade'].iloc[0]: # if this is a housemade material,
             quantity = None
 
@@ -3043,7 +3049,7 @@ def update_lot_route(lot_id):
             cost_per_unit = float(units.from_base(cost_per_unit, lot_unit))
 
         try:
-            result = update_lot(lot_id, lot_number=lot_number, quantity=quantity, expiration_date=expiration_date, location=location, cost_per_unit=cost_per_unit, supplier=supplier, expected_quantity=expected_quantity)
+            result = update_lot(lot_id, lot_number=lot_number, quantity=quantity, expiration_date=expiration_date, location=location, cost_per_unit=cost_per_unit, supplier=supplier, expected_quantity=expected_quantity, is_organic=is_organic)
         except LotChangedError as e:
             logging.warning(f"update_lot_route: {e}")
             flash('Nothing was saved: this lot\'s quantity changed since you opened the page '
@@ -3056,7 +3062,8 @@ def update_lot_route(lot_id):
             logging.info(f"Lot updated: lot_id={lot_id}, lot_number={lot_number}, quantity={quantity}")
             before = lot_df.iloc[0].to_dict()
             after = {k: v for k, v in dict(lot_number=lot_number, quantity=quantity, expiration_date=expiration_date,
-                                           location=location, cost_per_unit=cost_per_unit, supplier=supplier).items()
+                                           location=location, cost_per_unit=cost_per_unit, supplier=supplier,
+                                           is_organic=is_organic).items()
                      if v is not None}
             log_action('lot_updated', None, entity=('lot', lot_id), changes=diff(before, after))
             if quantity is not None:
