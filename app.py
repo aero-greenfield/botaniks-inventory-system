@@ -82,7 +82,7 @@ from services.batches import (
     # ADDED: planned-deduction-mode feature — a deferred Planned batch has no batch_materials rows;
     #        its lot picks live in the planned_lot_selections JSON column and are read/written here.
     get_planned_lot_selections, update_planned_lot_selections, clear_planned_lot_selections,
-    get_mix_batch_ids_for_lots,
+    get_mix_batch_ids_for_lots, get_organic_lot_ids,
 )
 from services.shipments import (
     create_shipment, get_all_shipments, get_shipment_by_id,
@@ -1419,6 +1419,7 @@ def batch_materials(batch_id):
     #          so mix-inside-mix shows too). Empty list for ordinary lots.
     def to_dicts(rows, seen):
         mix_ids = get_mix_batch_ids_for_lots([r[3] for r in rows])
+        organic_lots = get_organic_lot_ids([r[3] for r in rows])  # organic-traceability: frozen per lot
         out = []
         for r in rows:
             mix_id = mix_ids.get(r[3])
@@ -1429,6 +1430,7 @@ def batch_materials(batch_id):
                 'quantity_used_exact': float(units.from_base(r[1], r[2])) if r[1] is not None else 0.0,
                 # planned rows carry an 8th element flagging a lot that has since expired/been used up
                 'lot_status': (r[7] if len(r) > 7 else 'active'),
+                'is_organic': r[3] in organic_lots,
                 # `seen` stops a data loop from recursing forever; its size caps nesting at 5 levels.
                 'components': (to_dicts(get_batch_materials(mix_id), seen | {mix_id})
                                if mix_id and mix_id not in seen and len(seen) <= 5 else []),

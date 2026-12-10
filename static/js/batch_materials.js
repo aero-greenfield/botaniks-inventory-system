@@ -45,6 +45,8 @@ function renderRows(materials, depth) {
         var name = depth
             ? '<span style="display:inline-block;margin-left:calc(var(--sp-4) * ' + depth + ');color:var(--text-muted)">↳ ' + m.material_name + '</span>'
             : m.material_name;
+        // organic-traceability: each lot's status frozen at creation, so the chain reads true end to end.
+        if (m.is_organic) name += '<span class="attr-tag">Organic</span>';
         if (subs.length) {
             name += '<div style="font-size:12px;color:var(--text-muted);margin-left:calc(var(--sp-4) * ' + depth + ')">ingredients of the whole mix batch below</div>';
         }

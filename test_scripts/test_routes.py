@@ -984,3 +984,31 @@ def test_shipment_detail_and_manifest_carry_organic(client, auth, make_material,
 
     html = client.get(f"/shipments/{sid}", headers=auth).get_data(as_text=True)
     assert html.count('badge-organic">Organic') == 1
+
+
+def test_batch_materials_drawer_flags_organic_at_every_level(client, auth, make_material, make_lot, make_recipe, db):
+    # organic-traceability: the drawer marks each lot's frozen status, nested mix ingredients included.
+    mid = make_material("Matcha", is_organic=True)
+    lid = make_lot(mid, 100)
+    tid = make_material("Tin", unit="units", dimension="count", is_edible=False)
+    tlid = make_lot(tid, 50)
+    make_recipe("Component", [{"material_name": "Matcha", "quantity_needed": 10}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Component", 2, batch_number="C1", batch_type="mix",
+                   lot_selections={mid: [{"lot_id": lid, "qty": 20}]})
+    make_recipe("Blend", [{"material_name": "Component", "quantity_needed": 1}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Blend", 1, batch_number="B1", batch_type="mix",
+                   lot_selections={get_material_id("Component"): [{"lot_id": _mix_output_lot(db, "Component"), "qty": 1}]})
+    make_recipe("Tea", [{"material_name": "Blend", "quantity_needed": 1},
+                        {"material_name": "Tin", "quantity_needed": 1, "unit": "units"}])
+    fid = add_to_batches("Tea", 1, batch_number="F1",
+                         lot_selections={get_material_id("Blend"): [{"lot_id": _mix_output_lot(db, "Blend"), "qty": 1}],
+                                         tid: [{"lot_id": tlid, "qty": 1}]})
+
+    by_name = {m["material_name"]: m for m in client.get(f"/batches/{fid}/materials", headers=auth).get_json()["materials"]}
+    assert by_name["Blend"]["is_organic"] is True
+    assert by_name["Tin"]["is_organic"] is False
+    (component,) = by_name["Blend"]["components"]
+    (matcha,) = component["components"]
+    assert component["is_organic"] is True and matcha["is_organic"] is True

@@ -1746,6 +1746,26 @@ def get_batch_materials(batch_id):
 # ADDED: nested-mix-materials feature — a mix batch's output lot is recorded in batches.mix_lot_id,
 # so a lot consumed by another batch can be traced back to the mix batch that produced it. The
 # materials drawer uses this to list a mix lot's own ingredients beneath it.
+# organic-traceability — which of these lots were frozen as organic when created. A batched lookup
+# (one query per drawer level) so the positional batch-material tuples keep their shape.
+def get_organic_lot_ids(lot_ids):
+    """Returns the set of lot_ids in lot_ids whose frozen is_organic is true."""
+    if not lot_ids:
+        return set()
+    db = get_db_connection()
+    cursor = db.cursor()
+    try:
+        placeholders = ', '.join(['%s'] * len(lot_ids))
+        db.execute(cursor, f"SELECT lot_id FROM raw_material_lots WHERE is_organic AND lot_id IN ({placeholders})",
+                   tuple(lot_ids))
+        return {r[0] for r in cursor.fetchall()}
+    except Exception as e:
+        logging.error(f"Error getting organic lot ids: {e}")
+        return set()
+    finally:
+        db.close()
+
+
 def get_mix_batch_ids_for_lots(lot_ids):
     """Returns {lot_id: batch_id} for each lot in lot_ids that is a mix batch's output lot."""
     if not lot_ids:
