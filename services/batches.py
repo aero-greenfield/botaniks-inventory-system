@@ -1771,6 +1771,27 @@ def get_batch_materials(batch_id):
         db.close()
 
 
+# ADDED: nested-mix-materials feature — a mix batch's output lot is recorded in batches.mix_lot_id,
+# so a lot consumed by another batch can be traced back to the mix batch that produced it. The
+# materials drawer uses this to list a mix lot's own ingredients beneath it.
+def get_mix_batch_ids_for_lots(lot_ids):
+    """Returns {lot_id: batch_id} for each lot in lot_ids that is a mix batch's output lot."""
+    if not lot_ids:
+        return {}
+    db = get_db_connection()
+    cursor = db.cursor()
+    try:
+        placeholders = ', '.join(['%s'] * len(lot_ids))
+        db.execute(cursor, f"SELECT mix_lot_id, batch_id FROM batches WHERE mix_lot_id IN ({placeholders})",
+                   tuple(lot_ids))
+        return {lot_id: batch_id for lot_id, batch_id in cursor.fetchall()}
+    except Exception as e:
+        logging.error(f"Error getting mix batch ids for lots: {e}")
+        return {}
+    finally:
+        db.close()
+
+
 # ADDED: planned-deduction-mode feature — a deferred Planned batch has NO batch_materials rows
 # (nothing has been deducted yet); its lot picks live only in the planned_lot_selections JSON
 # column. These three helpers make those picks readable and editable before promotion, so the
