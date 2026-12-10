@@ -66,9 +66,16 @@ def create_database():
                    supplier TEXT,
                    location TEXT,
                    cost_per_unit REAL,
+                   -- organic-traceability: frozen when the lot is created, so history never drifts.
+                   is_organic BOOLEAN DEFAULT FALSE,
                    FOREIGN KEY (material_id) REFERENCES raw_materials(material_id)
                    )
                    """)
+
+    # organic-traceability — additive migration for pre-existing local SQLite DBs (same pattern as above).
+    cursor.execute("PRAGMA table_info(raw_material_lots)")
+    if "is_organic" not in {row[1] for row in cursor.fetchall()}:
+        cursor.execute("ALTER TABLE raw_material_lots ADD COLUMN is_organic BOOLEAN DEFAULT FALSE")
 
 
     #Recipes

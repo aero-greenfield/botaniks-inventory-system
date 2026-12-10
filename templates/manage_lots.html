@@ -59,7 +59,7 @@
         <tbody>
             {% for row in lots %}
             <tr>
-                <td><strong>{{ row.lot_number }}</strong></td>
+                <td><strong>{{ row.lot_number }}</strong>{% if row.is_organic %}<span class="attr-tag">Organic</span>{% endif %}</td>
                 <td>{{ row.material_name }}</td>
                 {# CHANGED: units-conversion-layer feature — quantity stored in base unit; convert for display. #}
                 <td>{{ row.quantity | disp_full(row.unit) }} {{ row.unit }}</td>

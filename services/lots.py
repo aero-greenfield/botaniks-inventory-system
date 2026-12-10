@@ -7,7 +7,7 @@ from services import order_by, search_where
 from config import business_now  # lot-expiration checks — see config.py
 
 _LOT_UPDATABLE_COLS = frozenset({"lot_number", "quantity", "received_date", "expiration_date",
-                                  "location", "supplier", "cost_per_unit", "status"})
+                                  "location", "supplier", "cost_per_unit", "status", "is_organic"})
 
 # Below this many units, a lot is treated as fully depleted. Deducting (nearly) all of a lot
 # leaves a tiny floating-point residual (e.g. 0.0000055) that is too small to be useful but
@@ -128,7 +128,7 @@ def get_active_lots_for_materials(material_ids):
     Ordered by received_date ASC (FIFO) within each material.
 
     returns: dict mapping material_id -> list of lot dicts, each with keys
-             lot_number, quantity, received_date, expiration_date, location, supplier.
+             lot_number, quantity, received_date, expiration_date, location, supplier, is_organic.
              Materials with no active lots are simply absent from the dict.
     """
     # ADDED: guard empty input — an empty IN () list is a SQL syntax error.
@@ -143,7 +143,7 @@ def get_active_lots_for_materials(material_ids):
         #        (rewritten to ? for SQLite by db.execute), never interpolated values.
         placeholders = ', '.join(['%s'] * len(material_ids))
         db.execute(cursor, f"""
-        SELECT material_id, lot_number, quantity, received_date, expiration_date, location, supplier
+        SELECT material_id, lot_number, quantity, received_date, expiration_date, location, supplier, is_organic
         FROM raw_material_lots
         WHERE material_id IN ({placeholders})
           AND quantity > 0 AND status = 'active'
@@ -153,7 +153,7 @@ def get_active_lots_for_materials(material_ids):
         result = cursor.fetchall()
 
         grouped = {}
-        for material_id, lot_number, quantity, received_date, expiration_date, location, supplier in result:
+        for material_id, lot_number, quantity, received_date, expiration_date, location, supplier, is_organic in result:
             grouped.setdefault(material_id, []).append({
                 'lot_number': lot_number,
                 'quantity': quantity,
@@ -161,6 +161,7 @@ def get_active_lots_for_materials(material_ids):
                 'expiration_date': expiration_date,
                 'location': location,
                 'supplier': supplier,
+                'is_organic': bool(is_organic),  # organic-traceability: frozen at receipt
             })
         return grouped
 
@@ -223,9 +224,12 @@ def receive_lot(material_id, lot_number, quantity, received_date, expiry_date=No
 
 
         db.execute(cursor, """
-        INSERT INTO raw_material_lots (material_id, lot_number, quantity, received_date, expiration_date, location, supplier, cost_per_unit)
-        VALUES(%s, %s, %s, %s, %s, %s, %s, %s)
-                   """,(material_id, lot_number, quantity, received_date, expiry_date, location, supplier, cost_per_unit))
+        INSERT INTO raw_material_lots (material_id, lot_number, quantity, received_date, expiration_date, location, supplier, cost_per_unit, is_organic)
+        SELECT %s, %s, %s, %s, %s, %s, %s, %s,
+               -- organic-traceability: freeze the material's organic status onto the lot at receipt.
+               (COALESCE(is_edible, FALSE) AND COALESCE(is_organic, FALSE))
+        FROM raw_materials WHERE material_id = %s
+                   """,(material_id, lot_number, quantity, received_date, expiry_date, location, supplier, cost_per_unit, material_id))
 
 
         if cursor.rowcount == 0:
@@ -291,7 +295,7 @@ def get_all_lots(material_id=None, page=None, per_page=50, sort_by=None, sort_di
     cursor = db.cursor()
     # CHANGED: units-conversion-layer feature — include the material's display unit so the
     #          manage-lots page can convert the stored base-unit quantity/cost back for display.
-    columns = ['lot_id', 'lot_number', 'material_name', 'material_id', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'unit']
+    columns = ['lot_id', 'lot_number', 'material_name', 'material_id', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'unit', 'is_organic']
 
     # sort/search feature — conditions built from fixed SQL fragments; user input is only ever a bound param.
     conditions, base_params = [], ()
@@ -312,7 +316,7 @@ def get_all_lots(material_id=None, page=None, per_page=50, sort_by=None, sort_di
         SELECT rml.lot_id, rml.lot_number, rm.name AS material_name, rm.material_id,
                rml.quantity, rml.received_date, rml.expiration_date,
                rml.location, rml.supplier, rml.cost_per_unit, rml.status,
-               rm.unit
+               rm.unit, rml.is_organic
         FROM raw_material_lots rml
         JOIN raw_materials rm ON rml.material_id = rm.material_id
         {where_sql}
@@ -429,7 +433,7 @@ def get_lot_by_id(lot_id):
         db.execute(cursor, """
         SELECT rml.lot_id, rml.material_id, rml.lot_number, rml.quantity, rml.received_date,
                rml.expiration_date, rml.location, rml.supplier, rml.cost_per_unit, rml.status,
-               rm.name AS material_name, rm.is_housemade, rm.unit, rm.dimension
+               rm.name AS material_name, rm.is_housemade, rm.unit, rm.dimension, rml.is_organic
         FROM raw_material_lots rml
         JOIN raw_materials rm ON rml.material_id = rm.material_id
         WHERE rml.lot_id = %s
@@ -438,7 +442,7 @@ def get_lot_by_id(lot_id):
         if result is None:
             raise ValueError(f"Lot with ID {lot_id} not found.")
 
-        columns = ['lot_id', 'material_id', 'lot_number', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'material_name', 'is_housemade', 'unit', 'dimension']
+        columns = ['lot_id', 'material_id', 'lot_number', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'material_name', 'is_housemade', 'unit', 'dimension', 'is_organic']
         df = pd.DataFrame([result], columns=columns) # create a dataframe with a single row. 
 
         return df
@@ -455,7 +459,7 @@ def get_lot_by_id(lot_id):
         db.close()
 
 
-def update_lot(lot_id, lot_number=None, quantity=None, received_date=None, expiration_date=None, location=None, supplier=None, cost_per_unit=None, status=None, is_housemade=None, expected_quantity=None):
+def update_lot(lot_id, lot_number=None, quantity=None, received_date=None, expiration_date=None, location=None, supplier=None, cost_per_unit=None, status=None, is_housemade=None, expected_quantity=None, is_organic=None):
     """
 
     lets user update any lot information.
@@ -489,7 +493,7 @@ def update_lot(lot_id, lot_number=None, quantity=None, received_date=None, expir
         'supplier': supplier, 
         'cost_per_unit': cost_per_unit, 
         'status': status,
-        
+        'is_organic': is_organic,  # organic-traceability: correction path for a mis-entered lot
     }.items():
         if value is not None:
             field[key] = value

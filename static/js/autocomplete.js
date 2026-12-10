@@ -27,9 +27,9 @@ function attachAutocomplete(input, fetchFn) {
         _activeDropdown = dropdown;
 
         items.slice(0, 10).forEach((raw, i) => {
-            // Items may be plain strings (materials) or {name, badge} objects (recipes).
+            // Items may be plain strings or {name, badges: [...]} objects (materials, recipes).
             const name = (typeof raw === 'string') ? raw : raw.name;
-            const badge = (typeof raw === 'string') ? null : raw.badge;
+            const badges = (typeof raw === 'string') ? [] : (raw.badges || []);
             const item = document.createElement('div');
             item.className = 'autocomplete-item';
             // store the selectable value so keyboard/Enter selection ignores the badge text
@@ -37,12 +37,14 @@ function attachAutocomplete(input, fetchFn) {
             const nameSpan = document.createElement('span');
             nameSpan.textContent = name;
             item.appendChild(nameSpan);
-            if (badge) {
+            badges.forEach((badge) => {
                 const badgeSpan = document.createElement('span');
-                badgeSpan.className = 'badge badge-' + (badge === 'Component' ? 'mix' : 'finished');
+                // Organic is an attribute (neutral tag); Component/Finished are batch types.
+                badgeSpan.className = badge === 'Organic' ? 'badge badge-organic'
+                    : 'badge badge-' + (badge === 'Component' ? 'mix' : 'finished');
                 badgeSpan.textContent = badge;
                 item.appendChild(badgeSpan);
-            }
+            });
             item.addEventListener('mousedown', (e) => {
                 e.preventDefault(); // prevent blur firing before click
                 input.value = name;
@@ -138,18 +140,21 @@ function attachAutocomplete(input, fetchFn) {
 async function fetchMaterials(q = '') {
     const res = await fetch('/api/materials?q=' + encodeURIComponent(q), { credentials: 'include' });
     const rows = await res.json();
-    // /api/materials returns [{name, is_housemade}]; map to {name, badge} so house-made
-    // materials show a "Component" pill in the dropdown (same pattern as fetchRecipes).
+    // /api/materials returns [{name, is_housemade, is_organic}]; house-made materials get a
+    // "Component" pill and organic ones an "Organic" tag (both when both apply).
     return rows.map(function(r) {
-        return { name: r.name, badge: r.is_housemade ? 'Component' : null };
+        const badges = [];
+        if (r.is_housemade) badges.push('Component');
+        if (r.is_organic) badges.push('Organic');
+        return { name: r.name, badges: badges };
     });
 }
 
 async function fetchRecipes(q = '') {
     const res = await fetch('/api/recipes?q=' + encodeURIComponent(q), { credentials: 'include' });
     const rows = await res.json();
-    // /api/recipes returns [{name, batch_type}]; map to {name, badge} for the dropdown.
+    // /api/recipes returns [{name, batch_type}]; map to {name, badges} for the dropdown.
     return rows.map(function(r) {
-        return { name: r.name, badge: r.batch_type === 'mix' ? 'Component' : 'Finished' };
+        return { name: r.name, badges: [r.batch_type === 'mix' ? 'Component' : 'Finished'] };
     });
 }

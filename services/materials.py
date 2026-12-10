@@ -404,9 +404,12 @@ def get_material_names(q=""):
     cursor = db.cursor()
     try:
         db.execute(cursor,
-            "SELECT name, is_housemade FROM raw_materials WHERE LOWER(name) LIKE LOWER(%s) ORDER BY name LIMIT 50",
+            "SELECT name, is_housemade, is_edible, is_organic FROM raw_materials WHERE LOWER(name) LIKE LOWER(%s) ORDER BY name LIMIT 50",
             (f"%{q}%",))
-        return [{"name": row[0], "is_housemade": bool(row[1])} for row in cursor.fetchall()]
+        # organic-traceability: is_organic here is the material's CURRENT flag (what new lots will get),
+        # edible-gated like the inventory tag.
+        return [{"name": row[0], "is_housemade": bool(row[1]), "is_organic": bool(row[2]) and bool(row[3])}
+                for row in cursor.fetchall()]
     except Exception as e:
         logging.error(f"get_material_names: {e}")
         return []

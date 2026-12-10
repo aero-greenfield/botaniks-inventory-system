@@ -5,7 +5,7 @@ from datetime import datetime
 from config import business_today
 import logging
 import pandas as pd
-from services import order_by, search_where
+from services import order_by, search_where, organic_subquery
 
 _UNSET = object()
 _EPS = 1e-9  # float tolerance when comparing allocated REAL quantities against a batch total
@@ -339,16 +339,17 @@ def get_shipment_materials(shipment_id):
     uses in the UI — so the export reads e.g. "1" kg, not "1000" g. Planned batches have no
     batch_materials rows (deduction deferred), so they simply contribute no rows here.
 
-    Columns: batch_number, product_name, material_name, lot_number, quantity_used, unit, cost_per_unit.
+    Columns: batch_number, product_name, material_name, lot_number, quantity_used, unit, cost_per_unit,
+    lot_is_organic (the lot's status frozen at creation).
     """
     db = get_db_connection()
     cursor = db.cursor()
     columns = ['batch_number', 'product_name', 'material_name', 'lot_number',
-               'quantity_used', 'unit', 'cost_per_unit']
+               'quantity_used', 'unit', 'cost_per_unit', 'lot_is_organic']
     try:
         db.execute(cursor, """
             SELECT b.batch_number, b.product_name, rm.name AS material_name,
-                   rml.lot_number, bm.quantity_used, rm.unit, bm.cost_per_unit
+                   rml.lot_number, bm.quantity_used, rm.unit, bm.cost_per_unit, rml.is_organic
             FROM shipment_batches sb
             JOIN batches b ON sb.batch_id = b.batch_id
             JOIN batch_materials bm ON bm.batch_id = b.batch_id
@@ -363,7 +364,7 @@ def get_shipment_materials(shipment_id):
                 qty_disp = units.from_base(r[4], r[5])
             except (TypeError, ValueError):
                 qty_disp = r[4]
-            rows.append((r[0], r[1], r[2], r[3], qty_disp, r[5], r[6]))
+            rows.append((r[0], r[1], r[2], r[3], qty_disp, r[5], r[6], bool(r[7])))
         return pd.DataFrame(rows, columns=columns)
 
     except Exception as e:
@@ -406,11 +407,12 @@ def get_shipment_by_id(shipment_id):
             'buyer_contact': row[9],
         }
 
-        db.execute(cursor, """
+        db.execute(cursor, f"""
             SELECT sb.shipment_batch_id, b.batch_id, b.batch_number, b.product_name,
                    sb.quantity, b.quantity, b.date_completed, b.expiration_date,
                    (SELECT product_unit FROM recipes
-                    WHERE LOWER(recipes.product_name) = LOWER(b.product_name) LIMIT 1) AS product_unit
+                    WHERE LOWER(recipes.product_name) = LOWER(b.product_name) LIMIT 1) AS product_unit,
+                   {organic_subquery('b.batch_id')} AS is_organic
             FROM shipment_batches sb
             JOIN batches b ON sb.batch_id = b.batch_id
             WHERE sb.shipment_id = %s
@@ -428,6 +430,7 @@ def get_shipment_by_id(shipment_id):
                 'date_completed': r[6],
                 'expiration_date': r[7],
                 'product_unit': r[8],
+                'is_organic': bool(r[9]),  # organic-traceability: from the frozen lot flags
             }
             for r in batch_rows
         ]

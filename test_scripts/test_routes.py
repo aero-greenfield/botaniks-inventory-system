@@ -101,7 +101,29 @@ def test_api_materials_autocomplete(client, auth, make_material):
     make_material("Matcha Ceremonial")
     make_material("Sugar")
     rows = client.get("/api/materials?q=matcha", headers=auth).get_json()
-    assert rows == [{"name": "Matcha Ceremonial", "is_housemade": False}]
+    assert rows == [{"name": "Matcha Ceremonial", "is_housemade": False, "is_organic": False}]
+
+
+def test_api_materials_flags_organic_only_when_edible(client, auth, make_material):
+    # organic-traceability: the autocomplete Organic tag follows the edible-gated material flag.
+    make_material("Org Matcha", is_organic=True)
+    make_material("Org Box", is_organic=True, is_edible=False)
+    make_material("Sugar")
+    flags = {r["name"]: r["is_organic"] for r in client.get("/api/materials", headers=auth).get_json()}
+    assert flags == {"Org Matcha": True, "Org Box": False, "Sugar": False}
+
+
+def test_lot_pages_show_frozen_organic_badge(client, auth, make_material, make_lot):
+    # organic-traceability: Manage Lots and the inventory lot drawer badge each lot by its frozen flag.
+    mid = make_material("Matcha", is_organic=True)
+    make_lot(mid, 100, lot_number="ORG-1")
+    from services.materials import update_raw_material
+    update_raw_material(mid, is_organic=False)
+    make_lot(mid, 100, lot_number="PLAIN-2")
+    for url in ("/manage-lots", "/inventory"):
+        html = client.get(url, headers=auth).get_data(as_text=True)
+        assert re.search(r'ORG-1(</strong>)?<span class="attr-tag">Organic', html), url
+        assert "PLAIN-2" in html and not re.search(r'PLAIN-2(</strong>)?<span class="attr-tag">', html), url
 
 
 def test_api_materials_flags_housemade(client, auth, make_material):
@@ -733,6 +755,19 @@ def test_edit_lot_untouched_quantity_does_not_overwrite_deduction(client, auth, 
     assert _audit_details(db, "lot_quantity_adjusted") == []
 
 
+def test_edit_lot_organic_correction_is_saved_and_audited(client, auth, make_material, make_lot, db):
+    # organic-traceability: a mis-entered lot can be fixed on the lot itself (material untouched).
+    mid = make_material("Matcha", unit="kg")
+    lid = make_lot(mid, 100000, lot_number="L1")
+    resp = client.post(f"/edit-lot/{lid}/update", data=_edit_lot_form(is_organic="1"), headers=auth)
+    assert resp.status_code == 302
+    cur = db.cursor()
+    db.execute(cur, "SELECT is_organic FROM raw_material_lots WHERE lot_id = %s", (lid,))
+    assert bool(cur.fetchone()[0]) is True
+    db.execute(cur, "SELECT changes FROM audit_log WHERE action = 'lot_updated'")
+    assert "is_organic" in (cur.fetchone()[0] or "")
+
+
 def test_edit_lot_zero_marks_inactive_and_logs_reason(client, auth, make_material, make_lot, db):
     mid = make_material("Matcha", unit="kg")
     lid = make_lot(mid, 100000, lot_number="L1")
@@ -949,3 +984,53 @@ def test_batch_materials_nests_mix_ingredients(client, auth, make_material, make
     (matcha,) = component["components"]
     assert matcha["material_name"] == "Matcha" and matcha["quantity_used"] == "20"
     assert matcha["components"] == []
+
+
+# --- organic-traceability: shipment detail + manifest -------------------------------------
+def test_shipment_detail_and_manifest_carry_organic(client, auth, make_material, make_lot, make_recipe, db):
+    from services.shipments import create_shipment, get_shipment_by_id, get_shipment_materials
+    mid = make_material("Matcha", is_organic=True)
+    lid = make_lot(mid, 100)
+    make_recipe("Tea", [{"material_name": "Matcha", "quantity_needed": 10}])
+    org = add_to_batches("Tea", 1, batch_number="T1", lot_selections={mid: [{"lot_id": lid, "qty": 10}]})
+    plain_mid = make_material("Sugar")
+    plain_lid = make_lot(plain_mid, 100)
+    make_recipe("Sweet", [{"material_name": "Sugar", "quantity_needed": 10}])
+    plain = add_to_batches("Sweet", 1, batch_number="S1", lot_selections={plain_mid: [{"lot_id": plain_lid, "qty": 10}]})
+    sid = create_shipment({org: 1, plain: 1})
+
+    flags = {b["batch_id"]: b["is_organic"] for b in get_shipment_by_id(sid)["batches"]}
+    assert flags == {org: True, plain: False}
+    lots = get_shipment_materials(sid).set_index("lot_number")["lot_is_organic"].to_dict()
+    assert lots == {f"LOT-{mid}-1": True, f"LOT-{plain_mid}-2": False}
+
+    html = client.get(f"/shipments/{sid}", headers=auth).get_data(as_text=True)
+    assert html.count('badge-organic">Organic') == 1
+
+
+def test_batch_materials_drawer_flags_organic_at_every_level(client, auth, make_material, make_lot, make_recipe, db):
+    # organic-traceability: the drawer marks each lot's frozen status, nested mix ingredients included.
+    mid = make_material("Matcha", is_organic=True)
+    lid = make_lot(mid, 100)
+    tid = make_material("Tin", unit="units", dimension="count", is_edible=False)
+    tlid = make_lot(tid, 50)
+    make_recipe("Component", [{"material_name": "Matcha", "quantity_needed": 10}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Component", 2, batch_number="C1", batch_type="mix",
+                   lot_selections={mid: [{"lot_id": lid, "qty": 20}]})
+    make_recipe("Blend", [{"material_name": "Component", "quantity_needed": 1}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Blend", 1, batch_number="B1", batch_type="mix",
+                   lot_selections={get_material_id("Component"): [{"lot_id": _mix_output_lot(db, "Component"), "qty": 1}]})
+    make_recipe("Tea", [{"material_name": "Blend", "quantity_needed": 1},
+                        {"material_name": "Tin", "quantity_needed": 1, "unit": "units"}])
+    fid = add_to_batches("Tea", 1, batch_number="F1",
+                         lot_selections={get_material_id("Blend"): [{"lot_id": _mix_output_lot(db, "Blend"), "qty": 1}],
+                                         tid: [{"lot_id": tlid, "qty": 1}]})
+
+    by_name = {m["material_name"]: m for m in client.get(f"/batches/{fid}/materials", headers=auth).get_json()["materials"]}
+    assert by_name["Blend"]["is_organic"] is True
+    assert by_name["Tin"]["is_organic"] is False
+    (component,) = by_name["Blend"]["components"]
+    (matcha,) = component["components"]
+    assert component["is_organic"] is True and matcha["is_organic"] is True

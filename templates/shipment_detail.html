@@ -115,6 +115,7 @@
             <tr>
                 <td>{{ row['batch_number'] or '—' }}</td>
                 <td><strong>{{ row['product_name'] }}</strong>
+                    {% if row['is_organic'] %}<span class="badge badge-organic">Organic</span>{% endif %}
                     <button class="materials-toggle" data-batch-id="{{ row['batch_id'] }}">&#9654; Materials</button></td>
                 <td class="num">{{ row['quantity'] }}<span style="color:var(--text-faint);"> / {{ row['batch_quantity'] }}</span>{% if row['product_unit'] %}<span style="color:var(--text-faint);font-weight:400;"> {{ row['product_unit'] }}</span>{% endif %}</td>
                 <td>{{ row['date_completed'] | fmt_date }}</td>

@@ -82,7 +82,7 @@ from services.batches import (
     # ADDED: planned-deduction-mode feature — a deferred Planned batch has no batch_materials rows;
     #        its lot picks live in the planned_lot_selections JSON column and are read/written here.
     get_planned_lot_selections, update_planned_lot_selections, clear_planned_lot_selections,
-    get_mix_batch_ids_for_lots,
+    get_mix_batch_ids_for_lots, get_organic_lot_ids,
 )
 from services.shipments import (
     create_shipment, get_all_shipments, get_shipment_by_id,
@@ -1419,6 +1419,7 @@ def batch_materials(batch_id):
     #          so mix-inside-mix shows too). Empty list for ordinary lots.
     def to_dicts(rows, seen):
         mix_ids = get_mix_batch_ids_for_lots([r[3] for r in rows])
+        organic_lots = get_organic_lot_ids([r[3] for r in rows])  # organic-traceability: frozen per lot
         out = []
         for r in rows:
             mix_id = mix_ids.get(r[3])
@@ -1429,6 +1430,7 @@ def batch_materials(batch_id):
                 'quantity_used_exact': float(units.from_base(r[1], r[2])) if r[1] is not None else 0.0,
                 # planned rows carry an 8th element flagging a lot that has since expired/been used up
                 'lot_status': (r[7] if len(r) > 7 else 'active'),
+                'is_organic': r[3] in organic_lots,
                 # `seen` stops a data loop from recursing forever; its size caps nesting at 5 levels.
                 'components': (to_dicts(get_batch_materials(mix_id), seen | {mix_id})
                                if mix_id and mix_id not in seen and len(seen) <= 5 else []),
@@ -2982,6 +2984,12 @@ def update_lot_route(lot_id):
         cost_per_unit = float(cost_per_unit_str) if cost_per_unit_str else None
 
         
+        # organic-traceability: unchecked boxes are absent from the POST. Only send the flag when it
+        # changed, and never for a mix lot (its status comes from the batch that produced it).
+        is_organic = request.form.get('is_organic') == '1'
+        if lot_df['is_housemade'].iloc[0] or is_organic == bool(lot_df['is_organic'].iloc[0]):
+            is_organic = None
+
         if lot_df['is_housemade'].iloc[0]: # if this is a housemade material,
             quantity = None
 
@@ -3043,7 +3051,7 @@ def update_lot_route(lot_id):
             cost_per_unit = float(units.from_base(cost_per_unit, lot_unit))
 
         try:
-            result = update_lot(lot_id, lot_number=lot_number, quantity=quantity, expiration_date=expiration_date, location=location, cost_per_unit=cost_per_unit, supplier=supplier, expected_quantity=expected_quantity)
+            result = update_lot(lot_id, lot_number=lot_number, quantity=quantity, expiration_date=expiration_date, location=location, cost_per_unit=cost_per_unit, supplier=supplier, expected_quantity=expected_quantity, is_organic=is_organic)
         except LotChangedError as e:
             logging.warning(f"update_lot_route: {e}")
             flash('Nothing was saved: this lot\'s quantity changed since you opened the page '
@@ -3056,7 +3064,8 @@ def update_lot_route(lot_id):
             logging.info(f"Lot updated: lot_id={lot_id}, lot_number={lot_number}, quantity={quantity}")
             before = lot_df.iloc[0].to_dict()
             after = {k: v for k, v in dict(lot_number=lot_number, quantity=quantity, expiration_date=expiration_date,
-                                           location=location, cost_per_unit=cost_per_unit, supplier=supplier).items()
+                                           location=location, cost_per_unit=cost_per_unit, supplier=supplier,
+                                           is_organic=is_organic).items()
                      if v is not None}
             log_action('lot_updated', None, entity=('lot', lot_id), changes=diff(before, after))
             if quantity is not None:

@@ -19,7 +19,7 @@ from services.batches import (
     update_batch, BatchReconcileError,
 )
 from services.lots import get_material_stock_from_lots
-from services.materials import get_raw_material
+from services.materials import get_raw_material, update_raw_material
 
 
 PAST = "2020-01-01"  # always overdue, so promote_planned_batches picks it up
@@ -275,6 +275,69 @@ def test_finished_batch_organic_when_only_input_is_organic_mix(make_material, ma
     df, _ = get_batches(page=1, per_page=50)
     row = df[df["batch_id"] == fid].iloc[0]
     assert int(row["is_organic"]) == 1
+
+
+# --- organic-traceability: lot flags are frozen at creation ----------------------------
+def _lot_organic(db, lot_id):
+    cur = db.cursor()
+    db.execute(cur, "SELECT is_organic FROM raw_material_lots WHERE lot_id = %s", (lot_id,))
+    return bool(cur.fetchone()[0])
+
+
+def _batch_organic(batch_id):
+    df, _ = get_batches(page=1, per_page=50)
+    return int(df[df["batch_id"] == batch_id].iloc[0]["is_organic"]) == 1
+
+
+def test_untick_material_does_not_change_existing_lots_or_batches(make_material, make_lot, make_recipe, db):
+    # Core regression: the label on a batch already made must not drift when the material changes.
+    mid = make_material("Matcha", is_organic=True)
+    lot_a = make_lot(mid, 100)
+    make_recipe("Tea", [{"material_name": "Matcha", "quantity_needed": 10}])
+    bid = add_to_batches("Tea", 1, batch_number="T1", lot_selections={mid: [{"lot_id": lot_a, "qty": 10}]})
+    update_raw_material(mid, is_organic=False)
+    assert _lot_organic(db, lot_a) is True
+    assert _batch_organic(bid)
+    assert _lot_organic(db, make_lot(mid, 100)) is False   # lots received after the untick are not organic
+
+
+def test_each_mix_run_freezes_its_own_lot(make_material, make_lot, make_recipe, db):
+    # Re-running a mix non-organically must not flip the earlier run's lot or what was made from it.
+    mid = make_material("Matcha", is_organic=True)
+    lot_org = make_lot(mid, 100)
+    make_recipe("Mix", [{"material_name": "Matcha", "quantity_needed": 1}],
+                batch_type="mix", product_unit="g", product_dimension="mass")
+    add_to_batches("Mix", 10, batch_number="M1", batch_type="mix", lot_selections={mid: [{"lot_id": lot_org, "qty": 10}]})
+    mix_lot_1 = _mix_lot_for(db, "Mix")
+    mix_mid = get_raw_material("Mix")[0]
+    make_recipe("Tea", [{"material_name": "Mix", "quantity_needed": 5}])
+    bid = add_to_batches("Tea", 1, batch_number="T1", lot_selections={mix_mid: [{"lot_id": mix_lot_1, "qty": 5}]})
+
+    update_raw_material(mid, is_organic=False)
+    lot_plain = make_lot(mid, 100)
+    m2 = add_to_batches("Mix", 10, batch_number="M2", batch_type="mix", lot_selections={mid: [{"lot_id": lot_plain, "qty": 10}]})
+    cur = db.cursor()
+    db.execute(cur, "SELECT mix_lot_id FROM batches WHERE batch_id = %s", (m2,))
+    mix_lot_2 = cur.fetchone()[0]
+
+    assert _lot_organic(db, mix_lot_1) is True
+    assert _lot_organic(db, mix_lot_2) is False
+    assert _batch_organic(bid)
+
+
+def test_batch_organic_ignores_non_edible_but_not_edible_lots(make_material, make_lot, make_recipe, db):
+    org = make_material("Matcha", is_organic=True)
+    tin = make_material("Tin", is_edible=False, unit="units", dimension="count")
+    sugar = make_material("Sugar")
+    lo, lt, ls = make_lot(org, 100), make_lot(tin, 10), make_lot(sugar, 100)
+    make_recipe("Tea", [{"material_name": "Matcha", "quantity_needed": 10},
+                        {"material_name": "Tin", "quantity_needed": 1, "unit": "units"}])
+    b1 = add_to_batches("Tea", 1, batch_number="T1", lot_selections={org: [{"lot_id": lo, "qty": 10}], tin: [{"lot_id": lt, "qty": 1}]})
+    make_recipe("Sweet", [{"material_name": "Matcha", "quantity_needed": 10},
+                          {"material_name": "Sugar", "quantity_needed": 10}])
+    b2 = add_to_batches("Sweet", 1, batch_number="S1", lot_selections={org: [{"lot_id": lo, "qty": 10}], sugar: [{"lot_id": ls, "qty": 10}]})
+    assert _batch_organic(b1)        # non-organic packaging is ignored
+    assert not _batch_organic(b2)    # one non-organic edible lot breaks it
 
 
 def test_get_batches_reports_mix_remaining_and_consumed_count(make_material, make_lot, make_recipe, db):
