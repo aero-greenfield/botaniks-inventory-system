@@ -139,6 +139,8 @@ def init_database():
                 supplier TEXT,
                 location TEXT,
                 cost_per_unit DOUBLE PRECISION,
+                -- organic-traceability: frozen at lot creation.
+                is_organic BOOLEAN DEFAULT FALSE,
                 FOREIGN KEY (material_id) REFERENCES raw_materials(material_id)
                         )
                         """)
@@ -155,6 +157,8 @@ def init_database():
                 supplier TEXT,
                 location TEXT,
                 cost_per_unit REAL,
+                -- organic-traceability: frozen at lot creation.
+                is_organic BOOLEAN DEFAULT FALSE,
                 FOREIGN KEY (material_id) REFERENCES raw_materials(material_id)
                         )
                         """)
