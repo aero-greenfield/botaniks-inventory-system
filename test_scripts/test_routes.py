@@ -101,7 +101,29 @@ def test_api_materials_autocomplete(client, auth, make_material):
     make_material("Matcha Ceremonial")
     make_material("Sugar")
     rows = client.get("/api/materials?q=matcha", headers=auth).get_json()
-    assert rows == [{"name": "Matcha Ceremonial", "is_housemade": False}]
+    assert rows == [{"name": "Matcha Ceremonial", "is_housemade": False, "is_organic": False}]
+
+
+def test_api_materials_flags_organic_only_when_edible(client, auth, make_material):
+    # organic-traceability: the autocomplete Organic tag follows the edible-gated material flag.
+    make_material("Org Matcha", is_organic=True)
+    make_material("Org Box", is_organic=True, is_edible=False)
+    make_material("Sugar")
+    flags = {r["name"]: r["is_organic"] for r in client.get("/api/materials", headers=auth).get_json()}
+    assert flags == {"Org Matcha": True, "Org Box": False, "Sugar": False}
+
+
+def test_lot_pages_show_frozen_organic_badge(client, auth, make_material, make_lot):
+    # organic-traceability: Manage Lots and the inventory lot drawer badge each lot by its frozen flag.
+    mid = make_material("Matcha", is_organic=True)
+    make_lot(mid, 100, lot_number="ORG-1")
+    from services.materials import update_raw_material
+    update_raw_material(mid, is_organic=False)
+    make_lot(mid, 100, lot_number="PLAIN-2")
+    for url in ("/manage-lots", "/inventory"):
+        html = client.get(url, headers=auth).get_data(as_text=True)
+        assert re.search(r'ORG-1(</strong>)?<span class="attr-tag">Organic', html), url
+        assert "PLAIN-2" in html and not re.search(r'PLAIN-2(</strong>)?<span class="attr-tag">', html), url
 
 
 def test_api_materials_flags_housemade(client, auth, make_material):

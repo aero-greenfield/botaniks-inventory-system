@@ -90,7 +90,7 @@
                             <tbody>
                                 {% for lot in row.lots %}
                                 <tr>
-                                    <td class="mono">{{ lot.lot_number | dash }}</td>
+                                    <td class="mono">{{ lot.lot_number | dash }}{% if lot.is_organic %}<span class="attr-tag">Organic</span>{% endif %}</td>
                                     {# CHANGED: units-conversion-layer feature — lot quantity stored in base unit. #}
                                     <td class="num">{{ lot.quantity | disp_full(row.unit) }} <span style="color:var(--text-faint);font-size:12px;">{{ row.unit }}</span></td>
                                     <td class="mono">{{ lot.received_date | fmt_date }}</td>

@@ -128,7 +128,7 @@ def get_active_lots_for_materials(material_ids):
     Ordered by received_date ASC (FIFO) within each material.
 
     returns: dict mapping material_id -> list of lot dicts, each with keys
-             lot_number, quantity, received_date, expiration_date, location, supplier.
+             lot_number, quantity, received_date, expiration_date, location, supplier, is_organic.
              Materials with no active lots are simply absent from the dict.
     """
     # ADDED: guard empty input — an empty IN () list is a SQL syntax error.
@@ -143,7 +143,7 @@ def get_active_lots_for_materials(material_ids):
         #        (rewritten to ? for SQLite by db.execute), never interpolated values.
         placeholders = ', '.join(['%s'] * len(material_ids))
         db.execute(cursor, f"""
-        SELECT material_id, lot_number, quantity, received_date, expiration_date, location, supplier
+        SELECT material_id, lot_number, quantity, received_date, expiration_date, location, supplier, is_organic
         FROM raw_material_lots
         WHERE material_id IN ({placeholders})
           AND quantity > 0 AND status = 'active'
@@ -153,7 +153,7 @@ def get_active_lots_for_materials(material_ids):
         result = cursor.fetchall()
 
         grouped = {}
-        for material_id, lot_number, quantity, received_date, expiration_date, location, supplier in result:
+        for material_id, lot_number, quantity, received_date, expiration_date, location, supplier, is_organic in result:
             grouped.setdefault(material_id, []).append({
                 'lot_number': lot_number,
                 'quantity': quantity,
@@ -161,6 +161,7 @@ def get_active_lots_for_materials(material_ids):
                 'expiration_date': expiration_date,
                 'location': location,
                 'supplier': supplier,
+                'is_organic': bool(is_organic),  # organic-traceability: frozen at receipt
             })
         return grouped
 
@@ -294,7 +295,7 @@ def get_all_lots(material_id=None, page=None, per_page=50, sort_by=None, sort_di
     cursor = db.cursor()
     # CHANGED: units-conversion-layer feature — include the material's display unit so the
     #          manage-lots page can convert the stored base-unit quantity/cost back for display.
-    columns = ['lot_id', 'lot_number', 'material_name', 'material_id', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'unit']
+    columns = ['lot_id', 'lot_number', 'material_name', 'material_id', 'quantity', 'received_date', 'expiration_date', 'location', 'supplier', 'cost_per_unit', 'status', 'unit', 'is_organic']
 
     # sort/search feature — conditions built from fixed SQL fragments; user input is only ever a bound param.
     conditions, base_params = [], ()
@@ -315,7 +316,7 @@ def get_all_lots(material_id=None, page=None, per_page=50, sort_by=None, sort_di
         SELECT rml.lot_id, rml.lot_number, rm.name AS material_name, rm.material_id,
                rml.quantity, rml.received_date, rml.expiration_date,
                rml.location, rml.supplier, rml.cost_per_unit, rml.status,
-               rm.unit
+               rm.unit, rml.is_organic
         FROM raw_material_lots rml
         JOIN raw_materials rm ON rml.material_id = rm.material_id
         {where_sql}
