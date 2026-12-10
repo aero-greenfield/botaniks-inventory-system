@@ -32,7 +32,7 @@ function renderBatchMaterials(data) {
 // CHANGED: nested-mix-materials feature — a row whose lot came out of a mix batch carries
 // m.components (that mix batch's own materials, same shape). They render as indented ↳ rows
 // directly beneath it, recursing for mix-inside-mix. Quantities on those rows are what the WHOLE
-// mix batch used, not this batch's share of it, hence the caption on the mix row.
+// mix batch used, not this batch's share of it.
 function renderRows(materials, depth) {
     var html = '';
     materials.forEach(function (m) {
@@ -47,9 +47,6 @@ function renderRows(materials, depth) {
             : m.material_name;
         // organic-traceability: each lot's status frozen at creation, so the chain reads true end to end.
         if (m.is_organic) name += '<span class="attr-tag">Organic</span>';
-        if (subs.length) {
-            name += '<div style="font-size:12px;color:var(--text-muted);margin-left:calc(var(--sp-4) * ' + depth + ')">ingredients of the whole mix batch below</div>';
-        }
         html += '<tr><td>' + name + '</td><td>' + m.lot_number + stale + '</td><td class="num center">' +
                 m.quantity_used + '</td><td class="center">' + m.unit + '</td><td class="num center">' + cpu + '</td></tr>';
         html += renderRows(subs, depth + 1);
